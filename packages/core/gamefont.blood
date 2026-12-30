@@ -1,0 +1,84 @@
+namespace jm.core
+
+pub const GAME_FONT_ENTRY: str = "net/runelite/client/ui/runescape.ttf"
+
+pub fn gamefont_extract_from_zip(zip_bytes: [u8]) -> Option<Vec<u8>> {
+    let archive = try { zip.Archive.from_bytes(zip_bytes)? } catch { _ => return .None }
+    let data = try { archive.bytes(GAME_FONT_ENTRY, zip.Options.default())? } catch { _ => return .None }
+    .Some(data)
+}
+
+priv struct GfJarCandidate {
+    path: str
+    modified_ns: i64
+}
+
+priv fn gf_cmp_jar_desc(a: GfJarCandidate, b: GfJarCandidate) -> Ordering {
+    if a.modified_ns > b.modified_ns {
+        .Less
+    } else if a.modified_ns < b.modified_ns {
+        .Greater
+    } else if a.path > b.path {
+        .Less
+    } else if a.path < b.path {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn delete_file(path: str) needs { std.sys.Fs } {
+    if is_file(path) {
+        let _ = try std.sys.Fs.remove(path)
+    }
+}
+
+priv fn find_font(repo_dir: str) -> Option<zip.Archive> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(repo_dir)? } catch { std.sys.IoError { .. } => return .None }
+    let jars: Vec<GfJarCandidate> = []
+    for i in 0..entries.len() {
+        let name = fold_text(entries[i].name)
+        if name.starts_with("CLIENT-") && name.ends_with(".JAR") {
+            let full = std.path.join(repo_dir, entries[i].name)
+            let stat = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => continue }
+            if !(stat.kind is .Dir) {
+                jars.push(GfJarCandidate { path: full, modified_ns: stat.modified.ns })
+            }
+        }
+    }
+    jars.sort_by { a, b => gf_cmp_jar_desc(a, b) }
+
+    for i in 0..jars.len() {
+        let data = try { std.sys.Fs.read(jars[i].path)? } catch { std.sys.IoError { .. } => continue }
+        let archive = try { zip.Archive.from_bytes(data.view_of())? } catch { _ => continue }
+        if archive.find(GAME_FONT_ENTRY) is .Some(_) {
+            return .Some(archive)
+        }
+    }
+    .None
+}
+
+pub fn gamefont_available(repo_dir: str) -> bool needs { std.sys.Fs } {
+    find_font(repo_dir).is_some()
+}
+
+pub fn gamefont_sync(wanted: bool, repo_dir: str, target_path: str) -> bool needs { std.sys.Fs } {
+    if !wanted {
+        delete_file(target_path)
+        return false
+    }
+    if is_file(target_path) {
+        return true
+    }
+    let .Some(archive) = find_font(repo_dir) else { return false }
+    let data = try { archive.bytes(GAME_FONT_ENTRY, zip.Options.default())? } catch { _ => return false }
+    if std.sys.Fs.exists(target_path) catch { std.sys.IoError { .. } => false } {
+        return false
+    }
+    try {
+        disk_replace(target_path, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

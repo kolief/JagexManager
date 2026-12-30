@@ -1,0 +1,281 @@
+namespace jm.app
+
+pub fn App.sign_in_start(mut a: App) needs { Host } {
+    if a.sign_in is .Some(_) { return }
+    let look = if !a.look.dark {
+        jm.win32.LoginLook.light()
+    } else if a.settings.theme == .RuneLite && !a.contrast {
+        jm.win32.LoginLook.runelite()
+    } else {
+        jm.win32.LoginLook.dark()
+    }
+    let error: Option<str> = try {
+        let flow = jm.core.LoginFlow.create()?
+        let window = jm.win32.Login.open(a.hwnd, a.paths.data, flow.start_url(), jm.win32.code_redirects(), look)?
+        a.sign_in = .Some(SignIn { id: a.fresh_id(), window, flow, working: false })
+        .None
+    } catch {
+        jm.win32.Win32Error { message, .. } => .Some(message)
+        std.sys.IoError { path, kind } => .Some(jm.win32.io_text(std.sys.IoError { path, kind }))
+    }
+    if error is .Some(text) { a.say(text) }
+}
+
+pub fn App.poll_login(mut a: App) needs { Host } {
+    loop {
+        let event: Option<jm.win32.LoginEvent> = match a.sign_in {
+            .Some(s) => s.window.poll()
+            .None => .None
+        }
+        match move event {
+            .Some(.Redirect { url }) => {
+                let held = std.mem.replace(mut a.sign_in, .None)
+                if move held is .Some(s) {
+                    if !s.working { a.jobs.push(.Advance { login: s.id, flow: s.flow.clone(), url }) }
+                    s.working = true
+                    a.sign_in = .Some(move s)
+                }
+            }
+            .Some(.Closed { error }) => {
+                a.close_login()
+                a.stale = true
+                if error is .Some(text) { a.say(text) }
+            }
+            .None => return
+        }
+    }
+}
+
+pub fn App.close_login(mut a: App) needs { Host } {
+    let taken = std.mem.replace(mut a.sign_in, .None)
+    if move taken is .Some(s) { s.window.close() }
+}
+
+pub fn App.advanced(mut a: App, login: u64, move result: Result<jm.core.LoginStep, str>) needs { Host } {
+    let ours = match a.sign_in {
+        .Some(s) => s.id == login
+        .None => false
+    }
+    if !ours { return }
+    match move result {
+        .Err(text) => {
+            a.close_login()
+            a.say(text)
+        }
+        .Ok(step) => {
+            let next: Option<str> = .None
+            let account: Option<jm.core.Account> = .None
+            let held = std.mem.replace(mut a.sign_in, .None)
+            if move held is .Some(s) {
+                s.working = false
+                next = s.flow.apply(move step)
+                account = s.flow.account.clone()
+                if next is .Some(url) { s.window.visit(url, jm.win32.token_redirects()) }
+                a.sign_in = .Some(move s)
+            }
+            if next is .Some(_) { return }
+            a.close_login()
+            if move account is .Some(added) {
+                let name = added.name.clone()
+                a.roster.add_account(move added)
+                a.drop_clients()
+                if a.save() { a.say("Signed in as $name.") }
+            }
+        }
+    }
+}
+
+pub fn App.remove(mut a: App, id: str) needs { Host } {
+    let .Some(view) = a.account(id) else { return }
+    if !a.confirm("Remove ${view.name} from JagexManager?\n\nRunning clients stay open. To end the session everywhere, use \"End sessions\" in your Jagex account settings.", "Remove account") { return }
+    let _ = a.roster.remove_account(id)
+    a.drop_clients()
+    if a.save() { a.say("Removed ${view.name}.") }
+}
+
+pub fn App.is_searching(mut a: App) -> bool {
+    if a.roster.search.is_empty() { return false }
+    a.say("Clear the search to reorder accounts.")
+    true
+}
+
+pub fn App.keep(mut a: App, id: str) needs { Host } {
+    if !a.save() { return }
+    let count = a.roster.accounts.len()
+    for i in 0..count {
+        if a.roster.accounts[i].account.id == id {
+            let name = a.roster.accounts[i].account.name.clone()
+            a.say("Moved $name to ${i + 1} of $count.")
+        }
+    }
+}
+
+pub fn App.nudge(mut a: App, id: str, step: i64) needs { Host } {
+    if a.is_searching() { return }
+    for i in 0..a.roster.accounts.len() {
+        if a.roster.accounts[i].account.id == id {
+            if a.roster.move_to(id, i.to_i64() + step) {
+                a.keep(id)
+                a.seek = .Some(grip_id(id))
+            }
+            return
+        }
+    }
+}
+
+pub fn App.drag(mut a: App, id: str, kind: ui.DragKind, y: f32) needs { Host } {
+    match kind {
+        .Start => {
+            if a.is_searching() { return }
+            a.dragged = .Some(id.clone())
+            a.page.dragged = .Some(id.clone())
+            a.moved = false
+        }
+        .Move => {
+            if a.dragged != .Some(id.clone()) { return }
+            let above: i64 = 0
+            let passed: i64 = 0
+            for card in a.page.cards {
+                if card.id == id { continue }
+                passed += 1
+                for (other, rect) in a.cards {
+                    if other == card.id && y > rect.y + rect.h / 2.0 { above = passed }
+                }
+            }
+            if a.roster.move_to(id, above) {
+                a.moved = true
+                a.cards = []
+            }
+        }
+        .End | .Cancel => {
+            if a.dragged is .None { return }
+            a.dragged = .None
+            a.page.dragged = .None
+            if a.moved {
+                a.keep(id)
+                a.seek = .Some(grip_id(id))
+            }
+        }
+    }
+}
+
+pub fn App.open_launcher(mut a: App, id: str) needs { Host } {
+    if !a.may_use_launcher() { return }
+    let .Some(view) = a.account(id) else { return }
+    let error: Option<str> = try {
+        let .Some(launcher) = jm.win32.Launcher.find()? else {
+            a.say("Open the Jagex Launcher once, then try again.")
+            return
+        }
+        let check = a.roster.check(id, launcher.read()?)
+        if check == .SignIn {
+            a.say(jm.core.sign_in_again(view.name))
+            return
+        }
+        let replace = check == .Stranger
+        if replace && !a.confirm("The Jagex Launcher is signed in to an account that is not in JagexManager. Sign it out and continue?", "Jagex Launcher") { return }
+        a.errand = .Some(Errand { account: .Some((id.clone(), view.name.clone())), launcher, replace, open: true })
+        a.busy_launcher = true
+        a.jobs.push(.CloseLauncher(jm.win32.Launcher.location()))
+        .None
+    } catch {
+        jm.win32.LauncherError { message } => .Some(message)
+    }
+    if error is .Some(text) { a.say(text) }
+}
+
+pub fn App.sign_out_launcher(mut a: App) needs { Host } {
+    if !a.may_use_launcher() { return }
+    let error: Option<str> = try {
+        let .Some(launcher) = jm.win32.Launcher.find()? else {
+            a.say("The Jagex Launcher is not signed in.")
+            return
+        }
+        if !a.confirm("Sign the Jagex Launcher out? It closes first if it is open. Your accounts stay in JagexManager.", "Jagex Launcher") { return }
+        a.errand = .Some(Errand { account: .None, launcher, replace: false, open: jm.win32.Launcher.running() })
+        a.busy_launcher = true
+        a.jobs.push(.CloseLauncher(jm.win32.Launcher.location()))
+        .None
+    } catch {
+        jm.win32.LauncherError { message } => .Some(message)
+    }
+    if error is .Some(text) { a.say(text) }
+}
+
+priv fn App.may_use_launcher(mut a: App) -> bool needs { Host } {
+    if a.busy_launcher { return false }
+    if !jm.win32.Launcher.installed() {
+        a.say("The Jagex Launcher was not found.")
+        return false
+    }
+    true
+}
+
+pub fn App.launcher_closed(mut a: App, error: Option<str>) needs { Host } {
+    let taken = std.mem.replace(mut a.errand, .None)
+    let .Some(e) = move taken else { return }
+    a.busy_launcher = false
+    let failed = error.clone()
+    if failed is .None {
+        failed = match e.account {
+            .Some((id, name)) => a.hand_over(id, name, e.launcher, e.replace)
+            .None => a.clear_launcher(e.launcher)
+        }
+        if failed is .None {
+            a.say(match e.account {
+                .Some((_, name)) => "Opened the Jagex Launcher as $name."
+                .None => "Signed the Jagex Launcher out."
+            })
+        }
+    }
+    if e.open && !jm.win32.Launcher.running() {
+        try { jm.win32.Launcher.start()? } catch { jm.win32.LauncherError { message } => a.say(message) }
+    }
+    if failed is .Some(text) { a.say(text) }
+}
+
+priv fn App.write_vault(a: App) -> Option<str> needs { Host } {
+    try {
+        jm.win32.vault_save(a.paths.vault, a.roster.to_accounts())?
+        .None
+    } catch {
+        jm.win32.Win32Error { message, .. } => .Some(message)
+        std.sys.IoError { path, kind } => .Some(jm.win32.io_text(std.sys.IoError { path, kind }))
+    }
+}
+
+priv fn App.hand_over(mut a: App, id: str, name: str, launcher: jm.win32.Launcher, replace: bool) -> Option<str> needs { Host } {
+    try {
+        let held = launcher.read()?
+        let handoff = a.roster.begin_handover(id, name, held, replace)?
+        let error = a.write_vault()
+        if error is .None {
+            error = try {
+                launcher.write(handoff.credentials, handoff.session_id)?
+                .None
+            } catch {
+                jm.win32.LauncherError { message } => .Some(message)
+            }
+        }
+        if error is .Some(_) {
+            if a.roster.undo_handover(handoff) && a.write_vault() is .Some(worse) { return .Some(worse) }
+            return error
+        }
+        if a.roster.finish_handover(handoff) { return a.write_vault() }
+        .None
+    } catch {
+        jm.win32.LauncherError { message } => .Some(message)
+        jm.core.PlayError { message } => .Some(message)
+    }
+}
+
+priv fn App.clear_launcher(mut a: App, launcher: jm.win32.Launcher) -> Option<str> needs { Host } {
+    try {
+        let held = launcher.read()?
+        launcher.clear()?
+        if held is .Some(own) && a.roster.adopt(own) { return a.write_vault() }
+        .None
+    } catch {
+        jm.win32.LauncherError { message } => .Some(message)
+    }
+}

@@ -1,0 +1,280 @@
+namespace jm.core
+
+priv const LOOKUP_PATH: str = "/m=hiscore_oldschool/index_lite.json"
+priv const LATEST_PATH: str = "/repos/kolief/JagexManager/releases/latest"
+priv const PAGE: str = "https://github.com/kolief/JagexManager/releases/tag/v0.2.0"
+priv const NOV_20: i64 = 1795132800
+
+priv fn fighter(prayer_rank: i32, prayer: i32) -> str {
+    let skills: Vec<str> = ["{\"name\":\"Overall\",\"rank\":5000,\"level\":1850,\"xp\":0}"]
+    for name in ["Attack", "Strength", "Defence", "Hitpoints", "Ranged", "Magic"] {
+        skills.push("{\"name\":\"$name\",\"rank\":1,\"level\":70,\"xp\":0}")
+    }
+    skills.push("{\"name\":\"Prayer\",\"rank\":$prayer_rank,\"level\":$prayer,\"xp\":0}")
+    "{\"name\":\"Someone\",\"skills\":[${std.text.join(skills, ",")}]}"
+}
+
+priv fn played(day: u8, seconds: i32) -> PlayDay {
+    PlayDay { year: 2026, month: 11, day: day, seconds: seconds }
+}
+
+priv fn put_jar(name: str, day: i64, entry: str, font: u8) needs { std.sys.Fs } fails { zip.Error, std.sys.IoError } {
+    let archive = zip.Archive.new()
+    let data: Vec<u8> = [font]
+    archive.put(entry, data.view_of(), .Deflated)?
+    let path = "/repo/$name"
+    std.sys.Fs.write(path, archive.to_bytes())?
+    let when = std.sys.FileTime.At { value: std.time.Timestamp { ns: (1767225600 + day * 86400) * 1_000_000_000 } }
+    std.sys.Fs.set_times(path, when, when)?
+}
+
+test "combat follows the game formula" {
+    assert(combat_level(1, 1, 1, 10, 1, 1, 1) == 3)
+    assert(combat_level(99, 99, 99, 99, 99, 99, 99) == 126)
+    assert(combat_level(70, 70, 70, 70, 70, 52, 70) == 87)
+    assert(combat_level(1, 1, 1, 10, 99, 1, 1) == 50)
+}
+
+test "hiscores give total and combat or nothing" {
+    assert(hiscores_parse_json(fighter(1, 52)) == .Some(Levels { total: 1850, combat: .Some(87) }))
+    assert(hiscores_parse_json(fighter(-1, 1)) == .Some(Levels { total: 1850, combat: .None }))
+    for json in [
+        "[]",
+        "{}",
+        "{\"skills\":{}}",
+        "{\"skills\":[{\"name\":\"Attack\",\"rank\":1,\"level\":99}]}",
+        "{\"skills\":[{\"name\":\"Overall\",\"rank\":-1,\"level\":32}]}",
+        "{\"skills\":[{\"name\":\"Overall\",\"rank\":\"1\",\"level\":\"32\"}]}",
+    ] {
+        assert(hiscores_parse_json(json) is .None)
+    }
+    assert(Levels { total: 1850, combat: .Some(87) }.text(",") == "Combat 87 · Total 1,850")
+    assert(Levels { total: 1850, combat: .Some(87) }.text(".") == "Combat 87 · Total 1.850")
+    assert(Levels { total: 32, combat: .None }.text(",") == "Total 32")
+}
+
+test "looks up the name on the hiscores" {
+    let web = http.ClientStubConfig.empty().with_route(answer(.Get, LOOKUP_PATH, 200, fighter(1, 52)))
+    provide { http.Client.Stub(move web) } {
+        assert(hiscores_find("Iron Man")? == .Some(Levels { total: 1850, combat: .Some(87) }))
+        assert(http.ClientStubCtrl.requests()[0].url == "https://secure.runescape.com$LOOKUP_PATH?player=Iron%20Man")
+    }
+}
+
+test "unknown names have no levels but other failures are told apart" {
+    let missing = http.ClientStubConfig.empty().with_route(answer(.Get, LOOKUP_PATH, 404, ""))
+    provide { http.Client.Stub(move missing) } {
+        assert(hiscores_find("Nobody")? is .None)
+    }
+    let busy = http.ClientStubConfig.empty().with_route(answer(.Get, LOOKUP_PATH, 503, "busy"))
+    provide { http.Client.Stub(move busy) } {
+        let found = try hiscores_find("Someone")
+        assert(found.is_err())
+    }
+}
+
+test "playtime is added to the day it was played" {
+    let utc = Zone.fixed(0)
+    let hour: i64 = 3600
+    assert(playday_record([], NOV_20 + 10 * hour, NOV_20 + 11 * hour + 1800, utc) == [played(20, 5400)])
+    assert(playday_record([], NOV_20 + 23 * hour, NOV_20 + 25 * hour, utc) == [played(20, 3600), played(21, 3600)])
+    assert(playday_record([played(20, 600)], NOV_20 + 10 * hour, NOV_20 + 10 * hour + 600, utc) == [played(20, 1200)])
+    assert(playday_record([played(13, 600), played(14, 600)], NOV_20 + 10 * hour, NOV_20 + 10 * hour + 60, utc) == [played(14, 600), played(20, 60)])
+    assert(playday_record([], NOV_20 + 11 * hour, NOV_20 + 10 * hour, utc).is_empty())
+}
+
+test "playtime splits at local midnight when the clocks change" {
+    let change: i64 = 1792890000
+    let zone = Zone { offset: 3600, shifts: [ZoneShift { at: change, offset: 0 }] }
+    let midnight: i64 = change - 2 * 3600
+    assert(playday_record([], midnight - 3600, midnight + 26 * 3600, zone) == [
+        PlayDay { year: 2026, month: 10, day: 24, seconds: 3600 },
+        PlayDay { year: 2026, month: 10, day: 25, seconds: 86400 },
+        PlayDay { year: 2026, month: 10, day: 26, seconds: 3600 },
+    ])
+}
+
+test "the week starts on the first day of the week where you live" {
+    let days: Vec<PlayDay> = [played(22, 600), played(23, 600), played(26, 60)]
+    assert(playday_week_seconds(days, 2026, 11, 26, 1) == 660)
+    assert(playday_week_seconds(days, 2026, 11, 26, 0) == 1260)
+}
+
+test "playtime text is short" {
+    let cases: Vec<(i64, str)> = [(59, ""), (60, "1m"), (2700, "45m"), (3600, "1h"), (12000, "3h 20m"), (97200, "27h")]
+    for (seconds, text) in cases {
+        assert((playday_format(seconds) ?? "") == text)
+    }
+}
+
+test "reads the names of RuneLite profiles" {
+    let long = make_str_of_len("x", 65)
+    let found = profiles_parse_json("{\"profiles\":[{\"id\":1,\"name\":\"Pking\",\"sync\":false},{\"id\":2,\"name\":\"default\"},{\"id\":3,\"name\":\"Iron Man\"},{\"id\":4,\"name\":\"pking\"},{\"id\":5,\"name\":\" padded\"},{\"id\":6,\"name\":\"say \\\"hi\\\"\"},{\"id\":7,\"name\":\"\"},{\"id\":8},{\"id\":-1,\"name\":\"$$rsprofile\"},{\"id\":9,\"name\":\"ends with \\\\\"},{\"id\":10,\"name\":\"$long\"},\"loose\"]}")
+    assert(found == ["default", "Iron Man", "Pking"])
+    for content in ["not json", "[]", "{\"profiles\":{}}"] {
+        assert(profiles_parse_json(content).is_empty())
+    }
+}
+
+test "finds the profile in launch options" {
+    let cases: Vec<(str, str)> = [
+        ("--debug", ""),
+        ("--profile=Iron", "Iron"),
+        ("--debug --profile Iron --safe-mode", "Iron"),
+        ("--profile=\"Iron Man\" --debug", "Iron Man"),
+        ("--not-profile=Iron", ""),
+    ]
+    for (options, profile) in cases {
+        assert((profiles_of(.Some(options.clone())) ?? "") == profile)
+    }
+    assert(profiles_of(.None) is .None)
+}
+
+test "picking a profile keeps only what differs from settings" {
+    let cases: Vec<(Option<str>, Option<str>, str, Option<str>)> = [
+        (.None, .None, "Iron", .Some("--profile=Iron")),
+        (.None, .Some("--profile=Main --debug"), "Iron", .Some("--profile=Iron --debug")),
+        (.None, .Some("--profile=Main --debug"), "Main", .None),
+        (.Some("--profile=Iron --debug"), .Some("--profile=Main --debug"), "Main", .None),
+        (.Some("--profile=Iron --safe-mode"), .Some("--profile=Main"), "Pking", .Some("--profile=Pking --safe-mode")),
+        (.Some("--debug --profile Main --safe-mode"), .None, "Iron Man", .Some("--profile=\"Iron Man\" --debug --safe-mode")),
+        (.Some("--debug"), .None, "Iron", .Some("--profile=Iron --debug")),
+        (.None, .None, "Iron\u{00A0}Man", .Some("--profile=\"Iron\u{00A0}Man\"")),
+    ]
+    for (own, shared, profile, expected) in cases {
+        assert(profiles_pick(own, shared, profile) == expected)
+    }
+}
+
+test "reads only plain tags on this repository's pages" {
+    let cases: Vec<(Option<str>, Option<str>, str)> = [
+        (.Some("v0.2.0"), .Some(PAGE), "0.2.0"),
+        (.Some("v10.0.12"), .Some(PAGE), "10.0.12"),
+        (.Some("0.2.0"), .Some(PAGE), ""),
+        (.Some("v0.2"), .Some(PAGE), ""),
+        (.Some("v0.2.0-beta"), .Some(PAGE), ""),
+        (.Some("v0.2.0"), .Some("https://evil.example/kolief/JagexManager/releases/tag/v0.2.0"), ""),
+        (.Some("v0.2.0"), .Some("https://github.com/someone/JagexManager/releases/tag/v0.2.0"), ""),
+        (.Some("v0.2.0"), .Some("https://github.com/kolief/JagexManager/releases/../../../someone/else"), ""),
+        (.Some("v0.2.0"), .Some("https://github.com:8443/kolief/JagexManager/releases/tag/v0.2.0"), ""),
+        (.Some("v0.2.0"), .Some("https://user:pw@github.com/kolief/JagexManager/releases/tag/v0.2.0"), ""),
+        (.Some("v0.2.0"), .Some("http://github.com/kolief/JagexManager/releases/tag/v0.2.0"), ""),
+        (.None, .Some(PAGE), ""),
+        (.Some("v0.2.0"), .None, ""),
+    ]
+    for (tag, page, version) in cases {
+        let shown: str = match release_read(tag, page) {
+            .Some(release) => release.version()
+            .None => ""
+        }
+        assert(shown == version)
+    }
+}
+
+test "offers only a newer release" {
+    let cases: Vec<(str, bool)> = [("v0.2.0", true), ("v0.1.3", false), ("v0.1.2", false)]
+    for (tag, offered) in cases {
+        let web = http.ClientStubConfig.empty().with_route(answer(.Get, LATEST_PATH, 200, "{\"tag_name\":\"$tag\",\"html_url\":\"$PAGE\"}"))
+        provide { http.Client.Stub(move web) } {
+            assert(release_fetch(0, 1, 3).is_some() == offered)
+            assert(http.ClientStubCtrl.requests()[0].headers.get("User-Agent") == .Some("JagexManager"))
+        }
+    }
+}
+
+test "quietly offers nothing when GitHub cannot say" {
+    let cases: Vec<(u16, str)> = [(404, ""), (200, "<html>rate limited</html>"), (200, "{\"tag_name\":7}")]
+    for (status, body) in cases {
+        let web = http.ClientStubConfig.empty().with_route(answer(.Get, LATEST_PATH, status, body))
+        provide { http.Client.Stub(move web) } {
+            assert(release_fetch(0, 1, 3) is .None)
+        }
+    }
+}
+
+test "reads play flags and refuses anything else on the pipe" {
+    assert(command_parse(["--minimised", "--play-group", " Bossing "]) == .Some(Command { kind: .PlayGroup, target: .Some("Bossing") }))
+    assert(command_parse([""]) is .None)
+    assert(command_parse(["--minimised"]) is .None)
+    assert(command_parse(["--play", "a\u{0007}b"]) is .None)
+    for text in ["", "Launch\nMain", "play\nMain", "1\nMain", "Play\n", "Play"] {
+        assert(command_read(text) is .None)
+    }
+}
+
+test "copies the font from the newest client" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo")?
+        put_jar("client-1.0.1.jar", 1, GAME_FONT_ENTRY, 1)?
+        put_jar("client-1.0.2.jar", 2, GAME_FONT_ENTRY, 2)?
+        put_jar("runelite-api-1.0.3.jar", 3, GAME_FONT_ENTRY, 3)?
+        assert(gamefont_available("/repo"))
+        assert(gamefont_sync(true, "/repo", "/out/runescape.ttf"))
+        assert(std.sys.Fs.read("/out/runescape.ttf")? == [2])
+    }
+}
+
+test "skips clients without a readable font" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo")?
+        put_jar("client-1.0.1.jar", 1, GAME_FONT_ENTRY, 1)?
+        put_jar("client-1.0.2.jar", 2, "net/runelite/client/ui/other.ttf", 2)?
+        std.sys.write_text("/repo/client-1.0.3.jar", "half downloaded")?
+        assert(gamefont_available("/repo"))
+        assert(gamefont_sync(true, "/repo", "/repo/runescape.ttf"))
+        assert(std.sys.Fs.read("/repo/runescape.ttf")? == [1])
+    }
+}
+
+test "keeps working from its copy after RuneLite is gone" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.write("/out/runescape.ttf", [9])?
+        assert(!gamefont_available("/missing"))
+        assert(gamefont_sync(true, "/missing", "/out/runescape.ttf"))
+        assert(std.sys.Fs.read("/out/runescape.ttf")? == [9])
+        assert(!gamefont_sync(false, "/missing", "/out/runescape.ttf"))
+        assert(!std.sys.Fs.exists("/out/runescape.ttf")?)
+        assert(!gamefont_sync(false, "/missing", "/nowhere/runescape.ttf"))
+    }
+}
+
+test "reports a wanted font it cannot copy and leaves nothing behind" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo")?
+        put_jar("client-1.0.1.jar", 1, GAME_FONT_ENTRY, 1)?
+        std.sys.Fs.make_dir_all("/out/runescape.ttf")?
+        assert(!gamefont_sync(true, "/repo", "/out/runescape.ttf"))
+        assert(std.sys.Fs.list("/out")?.len() == 1)
+    }
+}
+
+test "offers nothing without a RuneLite client" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo")?
+        put_jar("runelite-api-1.0.1.jar", 1, GAME_FONT_ENTRY, 1)?
+        assert(!gamefont_available("/repo"))
+        assert(!gamefont_available("/missing"))
+        assert(!gamefont_sync(true, "/repo", "/repo/runescape.ttf"))
+        assert(std.sys.Fs.list("/repo")?.len() == 1)
+    }
+}
+
+test "windows fill the screens in a grid" {
+    let wide = Area { left: 0, top: 0, width: 1920, height: 1040 }
+    let side = Area { left: 1920, top: 0, width: 1280, height: 984 }
+    let quarter = Area { left: 0, top: 0, width: 960, height: 520 }
+    let right = Area { left: 960, top: 0, width: 960, height: 520 }
+    let below = Area { left: 0, top: 520, width: 960, height: 520 }
+    let last = Area { left: 960, top: 520, width: 960, height: 520 }
+    assert(tiles_lay(1, [wide]) == [wide])
+    assert(tiles_lay(4, [wide]) == [quarter, right, below, last])
+    assert(tiles_lay(3, [wide]) == [quarter, right, below])
+    assert(tiles_lay(3, [wide, side]) == [
+        Area { left: 0, top: 0, width: 960, height: 1040 },
+        Area { left: 960, top: 0, width: 960, height: 1040 },
+        side,
+    ])
+    assert(tiles_lay(2, []).is_empty())
+    assert(tiles_lay(0, [wide]).is_empty())
+}

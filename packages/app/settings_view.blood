@@ -1,0 +1,124 @@
+namespace jm.app
+
+priv fn section(key: str, title: str, room: f32, l: Look, mut f: Flow, mut v: ui.View<Msg>, body: |mut Flow, mut ui.View<Msg>| -> ()) {
+    card(key, l, inset(17.0, 13.0, 17.0, 13.0), mut v) { mut v =>
+        f.y += 13.0
+        say("title", title, l, .Heading, l.accent.rest, room, mut f, mut v)
+        f.gap("title-gap", 8.0, mut v)
+        body(mut f, mut v)
+        f.y += 13.0
+    }
+    f.gap("${key}-gap", 12.0, mut v)
+}
+
+priv fn pick(key: str, label: str, value: str, c: Choice, l: Look, mut f: Flow, mut v: ui.View<Msg>) {
+    let spot = f.within(32.0, l.line(.Body))
+    let slip = f.slip()
+    f.y += 32.0
+    v.row(key, ui.Box { w: .Fill, h: fixed(32.0) }) { mut v =>
+        v.row("label", ui.Box { w: .Fill, h: .Hug, pad: inset(0.0, spot.y - spot.slip() - (f.y - 32.0 - slip), 0.0, 0.0) }) { mut v => line("text", label, l, .Body, l.text, mut v, spot.slip()) }
+        combo("box", value, 160.0, label, "", slip, l, c, mut v)
+    }
+}
+
+priv fn toggle(key: str, text: str, on: bool, s: Setting, l: Look, mut f: Flow, mut v: ui.View<Msg>) {
+    let slip = f.slip()
+    f.y += 32.0
+    check(key, text, on, slip, l, .Toggle(s), mut v)
+}
+
+pub fn draw_settings(p: Page, w: f32, mut f: Flow, mut v: ui.View<Msg>) {
+    let l = p.look
+    let room = w - 74.0
+    pane(p, "settings", mut v) { mut v =>
+        section("client", "Game client", room, l, mut f, mut v) { mut f, mut v =>
+            combo("choice", p.client, room, "Default game client", "The client Play starts, unless a character has its own", f.slip(), l, .Client, mut v)
+            f.y += 32.0
+            f.gap("g1", 8.0, mut v)
+            say("status", p.client_status, l, .Body, l.quiet, room, mut f, mut v)
+            f.gap("g2", 8.0, mut v)
+            let button = l.line(.Body) + 18.0
+            let spot = f.spot(button, button)
+            f.y += button
+            v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                press(Press { key: "add", label: "Add client\u{2026}", spot, tip: "Add any other client by choosing its program" }, l, .AddClient, mut v)
+                if p.client_removable {
+                    press(Press { key: "remove", label: "Remove", spot, name: "Remove this client" }, l, .RemoveClient, mut v)
+                }
+            }
+            f.gap("g3", 12.0, mut v)
+            say("options-label", "Launch options", l, .Body, l.text, room, mut f, mut v)
+            f.gap("g4", 4.0, mut v)
+            field("options", .Options, "Launch options", "", p.options, room, p.focus, l, mut v)
+            tip("Only add options you understand: they can change what the client loads", l, mut v)
+            f.y += 32.0
+            f.gap("g5", 4.0, mut v)
+            wrapped("options-note", "Extra client options, such as --profile=Main.", l, l.quiet, room, false, mut f, mut v)
+            f.gap("g6", 12.0, mut v)
+            pick("gap", "Wait between clients", p.gap, .Gap, l, mut f, mut v)
+            f.gap("g7", 4.0, mut v)
+            wrapped("gap-note", "Play all and groups start one client at a time, waiting this long in between.", l, l.quiet, room, false, mut f, mut v)
+        }
+        section("appearance", "Appearance", room, l, mut f, mut v) { mut f, mut v =>
+            pick("theme", "Theme", p.theme, .Theme, l, mut f, mut v)
+            f.gap("g1", 8.0, mut v)
+            pick("font", "Font", p.font, .Font, l, mut f, mut v)
+            f.gap("g2", 8.0, mut v)
+            pick("sort", "Sort characters", p.sort, .Sort, l, mut f, mut v)
+        }
+        section("general", "General", room, l, mut f, mut v) { mut f, mut v =>
+            toggle("autostart", "Start with Windows", p.autostart, .Autostart, l, mut f, mut v)
+            f.gap("g1", 4.0, mut v)
+            toggle("tray", "Minimise to the notification area", p.tray, .Tray, l, mut f, mut v)
+            f.gap("g2", 4.0, mut v)
+            toggle("warn", "Warn before a membership runs out", p.warn, .Warn, l, mut f, mut v)
+            f.gap("g3", 4.0, mut v)
+            toggle("levels", "Show levels from the Old School hiscores", p.levels, .Levels, l, mut f, mut v)
+            f.gap("g4", 4.0, mut v)
+            toggle("updates", "Check for new versions", p.updates, .Updates, l, mut f, mut v)
+            f.gap("g5", 4.0, mut v)
+            wrapped("note", "Asks GitHub for the latest release when JagexManager starts. Nothing is downloaded by itself.", l, l.quiet, room, false, mut f, mut v)
+        }
+        section("windows", "Game windows", room, l, mut f, mut v) { mut f, mut v =>
+            toggle("placement", "Open each character's window where it was last time", p.placement, .Placement, l, mut f, mut v)
+            f.gap("g1", 4.0, mut v)
+            toggle("hotkeys", "Use hotkeys to bring game windows to the front", p.hotkeys, .Hotkeys, l, mut f, mut v)
+            f.gap("g2", 4.0, mut v)
+            wrapped("note", "Ctrl+Alt+1 to 9 bring the running characters to the front in list order, and Ctrl+Alt+0 brings the next one. On keyboards with AltGr, these keys stop AltGr typing characters such as { and [.", l, l.quiet, room, false, mut f, mut v)
+        }
+        if p.launcher {
+            section("launcher", "Jagex Launcher", room, l, mut f, mut v) { mut f, mut v =>
+                let out = Press { key: "out", label: "Sign out", name: "Sign out of the Jagex Launcher" }
+                v.row("row", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    wrapped("note", "Closes the launcher if it is open and signs it out. Your accounts stay here.", l, l.quiet, room - 12.0 - press_width(out, l, mut v), false, mut f, mut v)
+                    v.spacer("gap", fixed(12.0), fixed(1.0))
+                    press(out, l, .SignOutLauncher, mut v)
+                }
+            }
+        }
+        section("storage", "Storage", room, l, mut f, mut v) { mut f, mut v =>
+            wrapped("note", "Accounts are encrypted for your Windows user on this PC. Passwords are never stored.", l, l.quiet, room, false, mut f, mut v)
+            f.gap("g1", 8.0, mut v)
+            let button = l.line(.Body) + 18.0
+            let spot = f.spot(button, button)
+            f.y += button
+            let open = Press { key: "open", label: "Open folder", spot }
+            let left = room - 12.0 - press_width(open, l, mut v)
+            v.row("row", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.row("path", ui.Box { w: .Fill, h: .Hug }) { mut v => cut("text", p.folder, l, .Body, l.text, left, mut v) }
+                press(open, l, .OpenFolder, mut v)
+            }
+        }
+        section("backup", "Backup", room, l, mut f, mut v) { mut f, mut v =>
+            wrapped("note", "Saves your clients, settings, and each character's names, notes, groups and choices to a file. Sign-ins are not in it: on another PC, add your accounts first, then import.", l, l.quiet, room, false, mut f, mut v)
+            f.gap("g1", 8.0, mut v)
+            let button = l.line(.Body) + 18.0
+            let spot = f.spot(button, button)
+            f.y += button
+            v.row("row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                press(Press { key: "export", label: "Export\u{2026}", spot }, l, .Export, mut v)
+                press(Press { key: "import", label: "Import\u{2026}", spot }, l, .Import, mut v)
+            }
+        }
+    }
+}

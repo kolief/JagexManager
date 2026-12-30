@@ -1,0 +1,80 @@
+namespace jm.win32
+
+priv const PROGRAM: str = r"C:\Apps\JagexManager.exe"
+priv const COMMAND: str = "\"C:\\Apps\\JagexManager.exe\" --minimised"
+
+priv fn entry(name: str) -> Autostart {
+    Autostart { key: "Software\\JagexManager.Tests\\$name", program: .Some(PROGRAM) }
+}
+
+priv fn write_entry(a: Autostart, command: str) needs { Win32Sys } {
+    assert(Win32Sys.autostart_set(std.bytes.of_str(a.key), std.bytes.of_str(command)) == 0)
+}
+
+test "starts minimised from this program once enabled" {
+    provide { Win32Sys } {
+        let a = entry("enable")
+        a.set(false)?
+        assert !a.enabled()
+        a.set(true)?
+        assert a.enabled()
+        assert a.saved() == .Some(COMMAND)
+        a.set(false)?
+        a.set(false)?
+        assert !a.enabled()
+    }
+}
+
+test "a broken entry is repaired to this copy" {
+    provide { Win32Sys } {
+        let a = entry("broken")
+        for earlier in [
+            "\"C:\\Gone\\JagexManager.exe\" --minimised",
+            "C:\\Gone\\JagexManager.exe --minimised",
+            "\"C:\\Apps\\JagexManager.exe\" --hidden",
+            "\"C:\\Windows\" --minimised",
+        ] {
+            write_entry(a, earlier)
+            assert a.repair()
+            assert a.saved() == .Some(COMMAND)
+        }
+        a.set(false)?
+    }
+}
+
+test "an entry for another copy that still exists is left alone" {
+    provide { Win32Sys } {
+        let a = entry("other")
+        let other = "\"C:\\Windows\\System32\\cmd.exe\" --minimised"
+        write_entry(a, other)
+        assert a.repair()
+        assert a.saved() == .Some(other)
+        a.set(false)?
+    }
+}
+
+test "repairing without an entry adds none" {
+    provide { Win32Sys } {
+        let a = entry("none")
+        a.set(false)?
+        assert a.repair()
+        assert a.saved().is_none()
+    }
+}
+
+test "without a full program path nothing is written" {
+    provide { Win32Sys } {
+        let programs: Vec<Option<str>> = [.None, .Some(""), .Some("JagexManager.exe")]
+        for program in programs {
+            let a = Autostart { key: r"Software\JagexManager.Tests\partial", program: program.clone() }
+            let refused = try {
+                a.set(true)?
+                false
+            } catch {
+                Win32Error { .. } => true
+            }
+            assert refused
+            assert a.saved().is_none()
+        }
+    }
+}

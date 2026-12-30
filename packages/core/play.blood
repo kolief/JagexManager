@@ -1,0 +1,461 @@
+namespace jm.core
+
+priv const PLACE_TRIES: u8 = 2
+
+@derive(Copy, Eq)
+pub struct Watch {
+    pub tries: u8 = 0
+    pub last: Option<Placement> = .None
+}
+
+@derive(Eq)
+pub struct Seat {
+    pub account_id: str
+    pub account: str
+    pub character_id: str
+    pub name: str
+}
+
+@derive(Eq)
+pub struct Outcome {
+    pub account_id: str
+    pub character_id: str
+    pub name: str
+    pub program: str
+    pub error: Option<str>
+}
+
+@derive(Eq)
+pub enum Step {
+    Wait { seconds: i32 }
+    Start { seat: Seat }
+    Done
+}
+
+@derive(Eq)
+pub struct Batch {
+    pub outcomes: Vec<Outcome>
+    seats: Vec<Seat>
+    at: u64
+    gap: i32
+    launched: bool
+    waited: bool
+}
+
+@derive(Copy, Eq)
+pub struct Refresh {
+    pub reached: bool
+    pub changed: bool
+}
+
+@derive(Eq)
+pub struct Handoff {
+    pub account_id: str
+    pub session_id: str
+    pub credentials: Credentials
+    adopted: Option<Credentials>
+    owner: Option<str>
+    returned: bool
+}
+
+pub fn missing_client(program: str) -> str {
+    "$program was not found. Choose another client."
+}
+
+pub fn sign_in_again(account: str) -> str {
+    "Sign in to $account again to open it in the Jagex Launcher."
+}
+
+pub fn Outcome.summary(outcomes: Vec<Outcome>, place: str) -> str {
+    let total: u64 = outcomes.len()
+    let failed: u64 = 0
+    let shared: bool = true
+    let name: str = ""
+    let error: str = ""
+    for o in outcomes {
+        if o.error is .Some(text) {
+            if failed == 0 {
+                name = o.name.clone()
+                error = text.clone()
+            } else if text != error {
+                shared = false
+            }
+            failed += 1
+        }
+    }
+    let started: u64 = total - failed
+    if failed == 0 {
+        return if started == 1 {
+            "Started ${outcomes[0].name} in ${outcomes[0].program}."
+        } else {
+            "Started $started characters $place."
+        }
+    }
+    if started == 0 && shared {
+        return error
+    }
+    if started == 0 {
+        "No characters $place started. $name: $error"
+    } else {
+        "Started $started of $total characters $place. $name: $error"
+    }
+}
+
+pub fn Roster.seat(r: Roster, account_id: str, char_id: str) -> Option<Seat> {
+    let .Some(idx) = find_account_idx(r, account_id) else { return .None }
+    let .Some(at) = account_has_char(r.accounts[idx].account, char_id) else { return .None }
+    let pref: Preference = Roster.get_preference(r, account_id, char_id)
+    .Some(Seat {
+        account_id: account_id.clone()
+        account: r.accounts[idx].account.name.clone()
+        character_id: char_id.clone()
+        name: char_display_name(r.accounts[idx].account.characters[at], pref)
+    })
+}
+
+pub fn Roster.confirm(r: Roster, seat: Seat) fails { PlayError } {
+    let .Some(idx) = find_account_idx(r, seat.account_id) else {
+        fail PlayError { message: "${seat.account} is no longer in JagexManager." }
+    }
+    let .Some(_) = account_has_char(r.accounts[idx].account, seat.character_id) else {
+        fail PlayError { message: "${seat.name} is no longer on this account." }
+    }
+    if r.accounts[idx].expired {
+        fail PlayError {
+            message: "Jagex ended the session for ${r.accounts[idx].account.name}. Sign in again to play."
+        }
+    }
+}
+
+pub fn Roster.may_start(r: Roster, seat: Seat, program: str, installed: bool) -> bool fails { PlayError } {
+    Roster.confirm(r, seat)?
+    if r.running.contains(seat.character_id) {
+        return false
+    }
+    if !installed {
+        fail PlayError { message: missing_client(program) }
+    }
+    true
+}
+
+pub fn Roster.seats(r: Roster, chosen: Vec<(str, str)>) -> Vec<Seat> {
+    let out: Vec<Seat> = []
+    for (account_id, char_id) in chosen {
+        if Roster.seat(r, account_id, char_id) is .Some(seat) {
+            out.push(seat)
+        }
+    }
+    out
+}
+
+pub fn Roster.start_batch(mut r: Roster, seats: Vec<Seat>, gap: i32) -> Batch {
+    for seat in seats {
+        r.busy.insert(seat.character_id.clone())
+    }
+    Batch { outcomes: [], seats: seats.clone(), at: 0, gap: gap, launched: false, waited: false }
+}
+
+pub fn Batch.owners(b: Batch) -> Vec<str> {
+    let out: Vec<str> = []
+    for seat in b.seats {
+        if !out.contains(seat.account_id) {
+            out.push(seat.account_id.clone())
+        }
+    }
+    out
+}
+
+priv fn Batch.settle(mut b: Batch, program: str, error: Option<str>) {
+    if b.at < b.seats.len() {
+        let seat: Seat = b.seats[b.at].clone()
+        b.outcomes.push(Outcome {
+            account_id: seat.account_id
+            character_id: seat.character_id
+            name: seat.name
+            program: program.clone()
+            error: error.clone()
+        })
+        b.at += 1
+        b.waited = false
+    }
+}
+
+pub fn Batch.next(mut b: Batch, mut r: Roster) -> Step {
+    while b.at < b.seats.len() {
+        let known: Seat = b.seats[b.at].clone()
+        let seat: Seat = Roster.seat(r, known.account_id, known.character_id) ?? known
+        b.seats[b.at] = seat.clone()
+        let refused: Option<str> = try {
+            Roster.confirm(r, seat)?
+            .None
+        } catch {
+            PlayError { message } => .Some(message)
+        }
+        if refused.is_some() {
+            b.settle("", refused)
+            continue
+        }
+        if r.running.contains(seat.character_id) {
+            b.at += 1
+            b.waited = false
+            continue
+        }
+        if b.launched && b.gap > 0 && !b.waited {
+            b.waited = true
+            return .Wait { seconds: b.gap }
+        }
+        return .Start { seat: seat }
+    }
+    b.finish(mut r)
+    .Done
+}
+
+pub fn Batch.started(mut b: Batch, mut r: Roster, program: str, now_unix: i64) {
+    if b.at < b.seats.len() {
+        let seat: Seat = b.seats[b.at].clone()
+        Roster.attach(mut r, seat.character_id, now_unix)
+        Roster.stamp_played(mut r, seat.account_id, seat.character_id, now_unix)
+        b.launched = true
+        b.settle(program, .None)
+    }
+}
+
+pub fn Batch.failed(mut b: Batch, program: str, error: str) {
+    b.settle(program, .Some(error.clone()))
+}
+
+pub fn Batch.finish(b: Batch, mut r: Roster) {
+    for seat in b.seats {
+        let _ = r.busy.remove(seat.character_id)
+    }
+}
+
+pub fn Roster.attach(mut r: Roster, char_id: str, now_unix: i64) {
+    r.running.insert(char_id.clone(), now_unix)
+    r.watched.insert(char_id.clone(), Watch {})
+}
+
+pub fn Roster.detach(mut r: Roster, char_id: str) {
+    let _ = r.running.shift_remove(char_id)
+    let _ = r.watched.shift_remove(char_id)
+}
+
+pub fn Roster.detach_all(mut r: Roster) {
+    r.running = Map.new()
+    r.watched = Map.new()
+}
+
+pub fn Roster.watch(mut r: Roster, account_id: str, char_id: str, current: Option<Placement>) -> Option<Placement> {
+    if !r.running.contains(char_id) {
+        return .None
+    }
+    let seen: Watch = r.watched.lookup(char_id) ?? Watch {}
+    if !r.keep_placement {
+        seen.tries = PLACE_TRIES
+        r.watched.insert(char_id.clone(), seen)
+        return .None
+    }
+    let .Some(place) = current else { return .None }
+    let saved: Option<Placement> = Roster.get_preference(r, account_id, char_id).placement
+    if seen.tries < PLACE_TRIES && saved.is_some() && saved != current {
+        return saved
+    }
+    r.watched.insert(char_id.clone(), Watch { tries: PLACE_TRIES, last: .Some(place) })
+    .None
+}
+
+pub fn Roster.placed(mut r: Roster, char_id: str, moved: bool, current: Placement) {
+    let seen: Watch = r.watched.lookup(char_id) ?? Watch {}
+    if moved {
+        seen.tries += 1
+    } else {
+        seen.tries = PLACE_TRIES
+        seen.last = .Some(current)
+    }
+    r.watched.insert(char_id.clone(), seen)
+}
+
+pub fn Roster.record(mut r: Roster, chosen: Vec<(str, str)>, now_unix: i64, zone: Zone) {
+    for (account_id, char_id) in chosen {
+        let .Some(since) = r.running.lookup(char_id) else { continue }
+        let .Some(idx) = find_account_idx(r, account_id) else { continue }
+        let .Some(_) = account_has_char(r.accounts[idx].account, char_id) else { continue }
+        let pref: Preference = Roster.get_preference(r, account_id, char_id)
+        pref.playtime = playday_record(pref.playtime, since, now_unix, zone)
+        if r.keep_placement {
+            if r.watched.lookup(char_id) is .Some(seen) && seen.last is .Some(last) {
+                pref.placement = .Some(last)
+            }
+        }
+        store_preference(mut r, idx, char_id, move pref)
+        r.running.insert(char_id.clone(), now_unix)
+    }
+}
+
+pub fn Roster.close_rows(mut r: Roster, closed: Vec<(str, str)>, now_unix: i64, zone: Zone) {
+    Roster.record(mut r, closed, now_unix, zone)
+    for (_, char_id) in closed {
+        Roster.detach(mut r, char_id)
+    }
+}
+
+pub fn Roster.apply_refresh(
+    mut r: Roster,
+    account_id: str,
+    session_id: str,
+    move result: Result<Vec<Character>, JagexError>,
+) -> Refresh {
+    let found: Option<u64> = find_account_idx(r, account_id)
+    let current: bool = match found {
+        .Some(i) => r.accounts[i].account.session_id == session_id
+        .None => false
+    }
+    match move result {
+        .Ok(characters) => {
+            let .Some(idx) = found else { return Refresh { reached: true, changed: false } }
+            if !current {
+                return Refresh { reached: true, changed: false }
+            }
+            r.accounts[idx].expired = false
+            if characters == r.accounts[idx].account.characters {
+                return Refresh { reached: true, changed: false }
+            }
+            let latest: Account = r.accounts[idx].account.clone()
+            latest.characters = move characters
+            update_account(mut r, idx, move latest)
+            Refresh { reached: true, changed: true }
+        }
+        .Err(e) => {
+            if !e.rejected() {
+                return Refresh { reached: false, changed: false }
+            }
+            if found is .Some(idx) && current {
+                r.accounts[idx].expired = true
+            }
+            Refresh { reached: true, changed: false }
+        }
+    }
+}
+
+pub fn Roster.level_names(r: Roster) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for (_, c) in Roster.rows(r) {
+        let key: str = fold_text(c.name)
+        if !key.is_empty() && !seen.contains(key) {
+            seen.insert(move key)
+            out.push(c.name.clone())
+        }
+    }
+    out
+}
+
+pub fn Roster.set_levels(mut r: Roster, name: str, levels: Option<Levels>) {
+    for (_, c) in Roster.rows(r) {
+        if same_text(c.name, name) {
+            match levels {
+                .Some(found) => r.levels.insert(c.id.clone(), found)
+                .None => {
+                    let _ = r.levels.shift_remove(c.id)
+                }
+            }
+        }
+    }
+}
+
+pub fn Roster.forget_levels(mut r: Roster) {
+    r.levels = Map.new()
+}
+
+priv fn held_subject(held: Credentials) -> str {
+    (held.subject() catch { AuthError { .. } => .None }) ?? ""
+}
+
+priv fn held_issued(held: Credentials) -> i64 {
+    held.issued() catch { AuthError { .. } => 0 }
+}
+
+priv fn is_newer(kept: Option<Credentials>, held: Credentials) -> bool {
+    match kept {
+        .Some(own) => held_issued(own) <= held_issued(held)
+        .None => true
+    }
+}
+
+pub fn Roster.adopt(mut r: Roster, held: Credentials) -> bool {
+    let .Some(idx) = find_account_idx(r, held_subject(held)) else { return false }
+    if !is_newer(r.accounts[idx].account.credentials, held) {
+        return false
+    }
+    r.accounts[idx].account.credentials = .Some(held.clone())
+    true
+}
+
+pub fn Roster.begin_handover(
+    mut r: Roster,
+    account_id: str,
+    name: str,
+    held: Option<Credentials>,
+    replace: bool,
+) -> Handoff fails { PlayError } {
+    let .Some(idx) = find_account_idx(r, account_id) else {
+        fail PlayError { message: "$name is no longer in JagexManager." }
+    }
+    let owner: Option<str> = .None
+    let adopted: Option<Credentials> = .None
+    if held is .Some(creds) {
+        match find_account_idx(r, held_subject(creds)) {
+            .Some(at) => {
+                owner = .Some(r.accounts[at].account.id.clone())
+                if is_newer(r.accounts[at].account.credentials, creds) {
+                    adopted = .Some(creds.clone())
+                }
+            }
+            .None => {
+                if !replace {
+                    fail PlayError {
+                        message: "The Jagex Launcher was signed in to another account in the meantime. Try again."
+                    }
+                }
+            }
+        }
+    }
+    let returned: bool = owner == .Some(account_id.clone()) && adopted.is_some()
+    let chosen: Option<Credentials> = if returned {
+        adopted.clone()
+    } else {
+        r.accounts[idx].account.credentials.clone()
+    }
+    let .Some(credentials) = chosen else {
+        fail PlayError { message: sign_in_again(r.accounts[idx].account.name) }
+    }
+    r.accounts[idx].account.credentials = .None
+    Handoff {
+        account_id: account_id.clone()
+        session_id: r.accounts[idx].account.session_id.clone()
+        credentials: credentials
+        adopted: adopted
+        owner: owner
+        returned: returned
+    }
+}
+
+pub fn Roster.finish_handover(mut r: Roster, handoff: Handoff) -> bool {
+    if handoff.returned {
+        return false
+    }
+    let .Some(held) = handoff.adopted else { return false }
+    let .Some(owner) = handoff.owner else { return false }
+    let .Some(idx) = find_account_idx(r, owner) else { return false }
+    r.accounts[idx].account.credentials = .Some(held.clone())
+    true
+}
+
+pub fn Roster.undo_handover(mut r: Roster, handoff: Handoff) -> bool {
+    if handoff.returned {
+        return false
+    }
+    let .Some(idx) = find_account_idx(r, handoff.account_id) else { return false }
+    r.accounts[idx].account.credentials = .Some(handoff.credentials.clone())
+    true
+}

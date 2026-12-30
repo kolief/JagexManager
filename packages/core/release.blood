@@ -1,0 +1,123 @@
+namespace jm.core
+
+priv const RELEASE_LATEST_URL: str = "https://api.github.com/repos/kolief/JagexManager/releases/latest"
+priv const RELEASES_PATH: str = "/kolief/JagexManager/releases/"
+priv const RELEASE_MAX_BYTES: u64 = 256 * 1024
+
+@derive(Copy, Eq)
+priv struct RelSemVer {
+    major: u32
+    minor: u32
+    patch: u32
+}
+
+priv fn rel_parse_ver_part(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 6 {
+        return .None
+    }
+    let acc: u32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        acc = acc * 10 + (b - 48).to_u32()
+    }
+    .Some(acc)
+}
+
+priv fn rel_parse_tag(tag: str) -> Option<RelSemVer> {
+    if !tag.starts_with("v") {
+        return .None
+    }
+    let end = if tag.ends_with("\n") { tag.len() - 1 } else { tag.len() }
+    let rest = tag[1..end].clone()
+    let parts = rest.split(".")
+    if parts.len() != 3 {
+        return .None
+    }
+    let .Some(major) = rel_parse_ver_part(parts[0]) else { return .None }
+    let .Some(minor) = rel_parse_ver_part(parts[1]) else { return .None }
+    let .Some(patch) = rel_parse_ver_part(parts[2]) else { return .None }
+    .Some(RelSemVer { major: major, minor: minor, patch: patch })
+}
+
+priv fn escape_url(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b <= 32 || b >= 127 || b == 34 || b == 60 || b == 62 {
+            out.push_byte('%')
+            out.push_byte(HEX.byte((b >> 4).to_u64()))
+            out.push_byte(HEX.byte((b & 15).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn release_page(url: str) -> Option<str> {
+    let .Some(parts) = parse_url_parts(url) else { return .None }
+    if parts.scheme != "https" || parts.authority != "github.com" || parts.user || !parts.path.starts_with(RELEASES_PATH) {
+        return .None
+    }
+    let query = if parts.query.is_empty() { "" } else { "?${parts.query}" }
+    let fragment = if parts.fragment.is_empty() { "" } else { "#${parts.fragment}" }
+    .Some(escape_url("https://github.com${parts.path}$query$fragment"))
+}
+
+priv fn rel_is_newer(v: RelSemVer, cur_major: u32, cur_minor: u32, cur_patch: u32) -> bool {
+    if v.major != cur_major {
+        return v.major > cur_major
+    }
+    if v.minor != cur_minor {
+        return v.minor > cur_minor
+    }
+    v.patch > cur_patch
+}
+
+pub fn release_read(tag: Option<str>, page: Option<str>) -> Option<Release> {
+    let .Some(name) = tag else { return .None }
+    let .Some(ver) = rel_parse_tag(name) else { return .None }
+    let .Some(url) = page else { return .None }
+    let .Some(shown) = release_page(url) else { return .None }
+    .Some(Release { major: ver.major, minor: ver.minor, patch: ver.patch, page: shown })
+}
+
+pub fn Release.version(r: Release) -> str {
+    "${r.major}.${r.minor}.${r.patch}"
+}
+
+pub fn release_parse_json(json: str, cur_major: u32, cur_minor: u32, cur_patch: u32) -> Option<Release> {
+    if !json_whole(json) {
+        return .None
+    }
+    let root = std.json.Cursor.new(json)
+    let .Some(tag) = field_fold(root, "tag_name") else { return .None }
+    let .Some(page) = field_fold(root, "html_url") else { return .None }
+    let .Some(release) = release_read(json_text(tag), json_text(page)) else { return .None }
+    let ver = RelSemVer { major: release.major, minor: release.minor, patch: release.patch }
+    if rel_is_newer(ver, cur_major, cur_minor, cur_patch) { .Some(release) } else { .None }
+}
+
+pub fn release_fetch(cur_major: u32, cur_minor: u32, cur_patch: u32) -> Option<Release> needs { http.Client } {
+    let answer = try {
+        let req = http.ClientRequest.get(RELEASE_LATEST_URL)
+            .with_header("User-Agent", "JagexManager")?
+            .with_header("Accept", "application/vnd.github+json")?
+            .with_timeout(short_timeout())
+            .with_max_response_bytes(RELEASE_MAX_BYTES)
+        http.execute_with_redirects(req, http.RedirectConfig {})?
+    } catch {
+        _ => return .None
+    }
+    if !answer.is_ok() {
+        return .None
+    }
+    release_parse_json(read_lossy(answer.body), cur_major, cur_minor, cur_patch)
+}
+
+pub fn release_check() -> Option<Release> needs { http.Client } {
+    release_fetch(VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH)
+}

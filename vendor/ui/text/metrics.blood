@@ -1,0 +1,31 @@
+namespace ui
+
+pub const FONT_METRICS_LEN: u64 = 4u64
+
+@derive(Eq, Show, Copy)
+pub struct FontMetrics { ascent: f32, descent: f32, leading: f32, cap_height: f32 }
+
+@budget(max_heap_allocs: 0)
+pub fn FontMetrics.fallback(sc: f32) -> ui.FontMetrics {
+    let s = ui.nonneg_f32(sc)
+    ui.FontMetrics { ascent: 12.0 * s, descent: 4.0 * s, leading: 0.0, cap_height: 9.0 * s }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FontMetrics.valid(m: ui.FontMetrics) -> bool {
+    std.f32.is_finite(m.ascent) && std.f32.is_finite(m.descent) && std.f32.is_finite(m.leading)
+        && std.f32.is_finite(m.cap_height) && m.ascent > 0.0 && m.descent >= 0.0
+        && m.leading >= 0.0 && m.cap_height >= 0.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FontMetrics.line_h(m: ui.FontMetrics) -> f32 { m.ascent + m.descent + m.leading }
+
+@budget(max_heap_allocs: 0)
+pub fn FontMetrics.base(m: ui.FontMetrics) -> f32 { m.leading * 0.5 + m.ascent }
+
+@budget(max_heap_allocs: 0)
+pub fn FontMetrics.ink(m: ui.FontMetrics, w: f32, lines: u64) -> ui.engine.GlyphMetrics {
+    let n: u64 = if lines == 0u64 { 1u64 } else { lines }
+    ui.engine.GlyphMetrics { w, h: m.line_h() * n.to_f32(), base: m.base(), cap: m.cap_height }
+}

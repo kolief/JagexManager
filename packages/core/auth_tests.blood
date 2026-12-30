@@ -1,0 +1,374 @@
+namespace jm.core
+
+priv fn make_jwt(payload_json: str) -> str {
+    let hdr = base64url_encode(std.bytes.of_str("{\"alg\":\"none\"}").view_of())
+    let body = base64url_encode(std.bytes.of_str(payload_json).view_of())
+    "${hdr}.${body}.sig"
+}
+
+test "base64url encode and decode roundtrip" {
+    assert(base64url_encode(std.bytes.of_str("").view_of()) == "")
+    assert(base64url_encode(std.bytes.of_str("f").view_of()) == "Zg")
+    assert(base64url_encode(std.bytes.of_str("fo").view_of()) == "Zm8")
+    assert(base64url_encode(std.bytes.of_str("foo").view_of()) == "Zm9v")
+    assert(base64url_encode(std.bytes.of_str("foobar").view_of()) == "Zm9vYmFy")
+
+    let special: Vec<u8> = [251, 255, 191]
+    let enc = base64url_encode(special.view_of())
+    assert(enc == "-_-_")
+    let dec: Vec<u8> = base64url_decode(enc) catch {
+        AuthError { .. } => {
+            assert(false)
+            []
+        }
+    }
+    assert(dec == special)
+
+    let bad_len = try base64url_decode("a")
+    assert(bad_len.is_err())
+    let bad_char = try base64url_decode("ab+c")
+    assert(bad_char.is_err())
+    assert(base64url_decode("Zg==")? == base64url_decode("Zg")?)
+    let bad_pad = try base64url_decode("Zg=")
+    assert(bad_pad.is_err())
+}
+
+test "jwt claim and time parsing" {
+    let tok = make_jwt("{\"sub\":\"user-123\",\"iat\":1700000000,\"exp\":1700003600.5,\"nonce\":\"n-42\",\"flag\":true}")
+    let sub = jwt_claim(tok, "sub") catch {
+        AuthError { .. } => {
+            assert(false)
+            .None
+        }
+    }
+    assert(sub == .Some("user-123"))
+
+    let nonce = jwt_claim(tok, "nonce") catch {
+        AuthError { .. } => {
+            assert(false)
+            .None
+        }
+    }
+    assert(nonce == .Some("n-42"))
+
+    let missing = jwt_claim(tok, "missing") catch {
+        AuthError { .. } => {
+            assert(false)
+            .None
+        }
+    }
+    assert(missing == .None)
+
+    let non_str = jwt_claim(tok, "iat") catch {
+        AuthError { .. } => {
+            assert(false)
+            .None
+        }
+    }
+    assert(non_str == .None)
+
+    let iat = jwt_time(tok, "iat") catch {
+        AuthError { .. } => {
+            assert(false)
+            .None
+        }
+    }
+    assert(iat == .Some(1700000000))
+
+    let exp = jwt_time(tok, "exp") catch {
+        AuthError { .. } => {
+            assert(false)
+            .None
+        }
+    }
+    assert(exp == .Some(1700003600))
+
+    let non_num = jwt_time(tok, "sub") catch {
+        AuthError { .. } => {
+            assert(false)
+            .None
+        }
+    }
+    assert(non_num == .None)
+
+    assert((try jwt_claim("not.a.valid.jwt", "sub")).is_err())
+    assert((try jwt_claim("onlytwo.parts", "sub")).is_err())
+    assert((try jwt_claim("a.!!!.c", "sub")).is_err())
+    let arr_tok = make_jwt("[1,2,3]")
+    assert((try jwt_claim(arr_tok, "sub")).is_err())
+}
+
+test "credentials subject, issued, and complete" {
+    let valid_id = make_jwt("{\"sub\":\"acct-1\",\"iat\":1700000000}")
+    let complete = Credentials {
+        access_token: "at"
+        refresh_token: "rt"
+        id_token: valid_id.clone()
+    }
+    assert(Credentials.complete(complete))
+    let sub = Credentials.subject(complete) catch {
+        AuthError { .. } => {
+            assert(false)
+            .None
+        }
+    }
+    assert(sub == .Some("acct-1"))
+    let iat: i64 = Credentials.issued(complete) catch {
+        AuthError { .. } => {
+            assert(false)
+            0
+        }
+    }
+    assert(iat == 1700000000)
+
+    assert(!Credentials.complete(Credentials { access_token: "", refresh_token: "rt", id_token: valid_id.clone() }))
+    assert(!Credentials.complete(Credentials { access_token: "at", refresh_token: "", id_token: valid_id.clone() }))
+
+    let zero_iat = make_jwt("{\"sub\":\"acct-1\",\"iat\":0}")
+    assert(!Credentials.complete(Credentials { access_token: "at", refresh_token: "rt", id_token: zero_iat }))
+
+    let no_sub = make_jwt("{\"iat\":1700000000}")
+    assert(!Credentials.complete(Credentials { access_token: "at", refresh_token: "rt", id_token: no_sub }))
+
+    assert(!Credentials.complete(Credentials { access_token: "at", refresh_token: "rt", id_token: "bad" }))
+}
+
+test "pkce rfc 7636 vector and secret_create" {
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    let expected_challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    let pkce = Pkce.from(verifier)
+    assert(pkce.verifier == verifier)
+    assert(pkce.challenge == expected_challenge)
+
+    provide { std.sys.Random.Fixed } {
+        let s = secret_create(32) catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                ""
+            }
+        }
+        assert(s.len() == 43)
+        let p = Pkce.create() catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                Pkce.from("x")
+            }
+        }
+        assert(p.verifier.len() == 43)
+        assert(p.challenge.len() == 43)
+    }
+}
+
+test "percent encode and decode" {
+    assert(percent_encode("abc-_.~09") == "abc-_.~09")
+    assert(percent_encode("a b+c/d:e") == "a%20b%2Bc%2Fd%3Ae")
+    assert(percent_decode("a%20b%2Bc%2Fd%3Ae") == "a b+c/d:e")
+    assert(percent_decode("hello+world") == "hello+world")
+}
+
+test "auth urls and redirect detection" {
+    let login = auth_login_url("st-1", "ch-1")
+    assert(login.starts_with("https://account.jagex.com/oauth2/auth?"))
+    assert(login.contains("client_id=com_jagex_auth_desktop_launcher"))
+    assert(login.contains("code_challenge=ch-1"))
+    assert(login.contains("code_challenge_method=S256"))
+    assert(login.contains("state=st-1"))
+
+    let consent = auth_consent_url("id-tok", "n-1", "st-2")
+    assert(consent.starts_with("https://account.jagex.com/oauth2/auth?"))
+    assert(consent.contains("id_token_hint=id-tok"))
+    assert(consent.contains("nonce=n-1"))
+    assert(consent.contains("state=st-2"))
+    assert(consent.contains("client_id=1fddee4e-b100-4f4e-b2b0-097f9088f9d2"))
+
+    assert(auth_is_code_redirect("jagex:code=abc,state=xyz"))
+    assert(auth_is_code_redirect("JAGEX:code=abc,state=xyz"))
+    assert(auth_is_code_redirect("https://secure.runescape.com/m=weblogin/launcher-redirect?code=abc&state=xyz"))
+    assert(!auth_is_code_redirect("https://evil.example/m=weblogin/launcher-redirect?code=abc"))
+    assert(!auth_is_code_redirect("http://localhost#id_token=abc"))
+
+    assert(auth_is_token_redirect("http://localhost#id_token=abc&state=xyz"))
+    assert(auth_is_token_redirect("http://localhost/#id_token=abc&state=xyz"))
+    assert(auth_is_token_redirect("http://localhost?error=access_denied&state=xyz"))
+    assert(!auth_is_token_redirect("http://localhost/other#id_token=abc"))
+    assert(!auth_is_token_redirect("http://localhost.evil.com#id_token=abc"))
+}
+
+test "auth read code handles jagex scheme, https redirect, state mismatch, and error sanitization" {
+    let c1 = auth_read_code("jagex:code=my-code,state=s1", "s1") catch {
+        AuthError { .. } => {
+            assert(false)
+            ""
+        }
+    }
+    assert(c1 == "my-code")
+
+    let c2 = auth_read_code("https://secure.runescape.com/m=weblogin/launcher-redirect?code=web-code&state=s2", "s2") catch {
+        AuthError { .. } => {
+            assert(false)
+            ""
+        }
+    }
+    assert(c2 == "web-code")
+
+    let mm = try auth_read_code("jagex:code=my-code,state=wrong", "s1")
+    assert(mm.is_err())
+
+    let e1 = try auth_read_code("jagex:error=access_denied,state=s1", "s1")
+    let .Err(err1) = e1 else {
+        assert(false)
+        return
+    }
+    assert(err1.message == "Jagex refused the sign-in (access_denied).")
+
+    let e2 = try auth_read_code("jagex:error=Bad-Error!,state=s1", "s1")
+    let .Err(err2) = e2 else {
+        assert(false)
+        return
+    }
+    assert(err2.message == "Jagex refused the sign-in (unknown_error).")
+
+    let e3 = try auth_read_code("jagex:error=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,state=s1", "s1")
+    let .Err(err3) = e3 else {
+        assert(false)
+        return
+    }
+    assert(err3.message == "Jagex refused the sign-in (unknown_error).")
+}
+
+test "auth read id token handles fragment, query error fallback, and nonce verification" {
+    let tok = make_jwt("{\"sub\":\"u1\",\"nonce\":\"good-nonce\"}")
+    let url = "http://localhost#id_token=${tok}&state=st1"
+    let got = auth_read_id_token(url, "st1", "good-nonce") catch {
+        AuthError { .. } => {
+            assert(false)
+            ""
+        }
+    }
+    assert(got == tok)
+
+    let bad_nonce = try auth_read_id_token(url, "st1", "wrong-nonce")
+    assert(bad_nonce.is_err())
+
+    let err_url = "http://localhost?error=login_required&state=st1#id_token=${tok}&state=st1"
+    let e = try auth_read_id_token(err_url, "st1", "good-nonce")
+    let .Err(ae) = e else {
+        assert(false)
+        return
+    }
+    assert(ae.message == "Jagex refused the sign-in (login_required).")
+}
+
+test "parse_tokens_json and parse_session_json" {
+    let t = parse_tokens_json("{\"access_token\":\"a\",\"id_token\":\"i\",\"refresh_token\":\"r\"}") catch {
+        _ => {
+            assert(false)
+            Tokens { access_token: "", id_token: "", refresh_token: .None }
+        }
+    }
+    assert(t.access_token == "a")
+    assert(t.id_token == "i")
+    assert(t.refresh_token == .Some("r"))
+
+    let t2 = parse_tokens_json("{\"access_token\":\"a\",\"id_token\":\"i\"}") catch {
+        _ => {
+            assert(false)
+            Tokens { access_token: "", id_token: "", refresh_token: .None }
+        }
+    }
+    assert(t2.refresh_token == .None)
+
+    let no_access: Option<Tokens> = try parse_tokens_json("{\"access_token\":\"\",\"id_token\":\"i\"}")
+    assert(no_access is .None)
+    let not_json: Option<Tokens> = try parse_tokens_json("not json")
+    assert(not_json is .None)
+
+    let sid = parse_session_json("{\"sessionId\":\"sess-99\"}") catch {
+        _ => {
+            assert(false)
+            ""
+        }
+    }
+    assert(sid == "sess-99")
+    let no_session: Option<str> = try parse_session_json("{}")
+    assert(no_session is .None)
+}
+
+test "parse_characters_json membership unix, iso-8601, and dedup" {
+    let body = """
+    [
+      {
+        "accountId": "c1",
+        "displayName": "Zezima",
+        "membership": [
+          { "gameGroup": "OTHER", "expirationDate": 9999999999, "activeSubscription": true },
+          { "gameGroup": "RUNESCAPE", "expirationDate": 1700000000, "activeSubscription": false },
+          { "gameGroup": "RUNESCAPE", "expirationDate": 1750000000, "activeSubscription": true }
+        ]
+      },
+      {
+        "accountId": "c1",
+        "displayName": "DuplicateIgnored"
+      },
+      {
+        "accountId": "c2",
+        "displayName": "IsoPlayer",
+        "membership": [
+          { "gameGroup": "RUNESCAPE", "expirationDate": "2026-05-01T12:34:56Z", "activeSubscription": true }
+        ]
+      },
+      {
+        "accountId": "c3",
+        "membership": []
+      },
+      {
+        "accountId": ""
+      }
+    ]
+    """
+    let chars: Vec<Character> = parse_characters_json(body) catch {
+        JagexError { .. } => {
+            assert(false)
+            []
+        }
+    }
+    assert(chars.len() == 3)
+
+    assert(chars[0].id == "c1")
+    assert(chars[0].name == "Zezima")
+    assert(chars[0].membership == .Some(Membership { ends_unix: .Some(1750000000), renews: true }))
+
+    assert(chars[1].id == "c2")
+    assert(chars[1].name == "IsoPlayer")
+    assert(chars[1].membership == .Some(Membership { ends_unix: .Some(1777638896), renews: true }))
+
+    assert(chars[2].id == "c3")
+    assert(chars[2].name == "")
+    assert(chars[2].membership == .Some(Membership { ends_unix: .None, renews: false }))
+}
+
+test "jagex parse_display_name_json" {
+    assert(parse_display_name_json("{\"displayName\":\"Player\",\"suffix\":\"1234\"}") == .Some("Player#1234"))
+    assert(parse_display_name_json("{\"displayName\":\"Player\"}") == .Some("Player"))
+    assert(parse_display_name_json("{\"displayName\":\"Player\",\"suffix\":\"   \"}") == .Some("Player"))
+    assert(parse_display_name_json("{\"displayName\":\"   \",\"suffix\":\"1234\"}") == .None)
+    assert(parse_display_name_json("{}") == .None)
+    assert(parse_display_name_json("not json") == .None)
+}
+
+test "login flow start_url and intercepts" {
+    provide { std.sys.Random.Fixed } {
+        let flow = LoginFlow.create() catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            }
+        }
+        let start = LoginFlow.start_url(flow)
+        assert(start.starts_with("https://account.jagex.com/oauth2/auth?"))
+        assert(start.contains("code_challenge_method=S256"))
+        assert(LoginFlow.intercepts(flow, "jagex:code=abc,state=xyz"))
+        assert(LoginFlow.intercepts(flow, "https://secure.runescape.com/m=weblogin/launcher-redirect?code=abc&state=xyz"))
+        assert(!LoginFlow.intercepts(flow, "http://localhost#id_token=abc&state=xyz"))
+    }
+}

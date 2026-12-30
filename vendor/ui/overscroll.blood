@@ -1,0 +1,43 @@
+namespace ui
+
+pub fn Scene.absorb_fling<Msg>(mut w: Scene<Msg>, x: f32, y: f32, vy_px_s: f32, pre_fling: bool) -> bool {
+    if !(w.motion.pref is .Full) || !std.f32.is_finite(vy_px_s) || std.f32.round(vy_px_s) == 0.0 {
+        return false
+    }
+    if !fling_can_absorb(w) { return false }
+    let edge_eps: f32 = 0.01
+    let cursor = w.pointer_routes_len()
+    let stretch_target: Option<ui.engine.ScrollRange> = .None
+    let has_room = false
+    loop {
+        let .Some((s, idx)) = w.scroll_range_below(x, y, cursor) else { break () }
+        cursor = idx
+        let id = ui.Id { bits: s.key }
+        let can_stretch = s.overscroll is .Stretch && s.height > 0.0 && s.most > 0.0
+        if pre_fling && can_stretch && fling_allows(w, s.key, .Lineage) {
+            if w.eph.stretch_absorb_to_relax(id, vy_px_s, s.height, w.now_ns) {
+                w.scroll_moved = true
+                w.pending = w.pending.join(.Paint)
+                return true
+            }
+        }
+        if !fling_allows(w, s.key, .Ancestors) { continue }
+        if s.most > 0.0 {
+            let cur_y = w.eph.scroll_at(id, w.now_ns).x
+            if (vy_px_s > 0.0 && cur_y + edge_eps < s.most) || (vy_px_s < 0.0 && cur_y > edge_eps) {
+                has_room = true
+            }
+        }
+        if can_stretch && stretch_target is .None {
+            stretch_target = .Some(s)
+        }
+    }
+    if has_room { return false }
+    let .Some(st) = stretch_target else { return false }
+    if w.eph.stretch_absorb(ui.Id { bits: st.key }, vy_px_s, st.height, w.now_ns) {
+        w.scroll_moved = true
+        w.pending = w.pending.join(.Paint)
+        return true
+    }
+    false
+}

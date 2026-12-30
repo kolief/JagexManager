@@ -1,0 +1,58 @@
+namespace jm.core
+
+priv fn tiles_isqrt_ceil(n: u64) -> u64 {
+    if n <= 1 {
+        return n
+    }
+    let lo: u64 = 1
+    let hi: u64 = if n < 4294967296 { n } else { 4294967296 }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if mid >= (n + mid - 1) / mid {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    lo
+}
+
+pub fn tiles_split(screen: Area, count: u64) -> Vec<Area> {
+    if count == 0 {
+        return []
+    }
+    let cols = tiles_isqrt_ceil(count)
+    let rows = (count + cols - 1) / cols
+    let cols_i = cols.to_i32()
+    let rows_i = rows.to_i32()
+    let width = screen.width / cols_i
+    let height = screen.height / rows_i
+    let out: Vec<Area> = []
+    for tile in 0..count {
+        let col = (tile % cols).to_i32()
+        let row = (tile / cols).to_i32()
+        out.push(Area {
+            left: screen.left + col * width
+            top: screen.top + row * height
+            width: width
+            height: height
+        })
+    }
+    out
+}
+
+pub fn tiles_lay(count: u64, screens: Vec<Area>) -> Vec<Area> {
+    let n = screens.len()
+    if n == 0 || count == 0 {
+        return []
+    }
+    let out: Vec<Area> = []
+    for i in 0..n {
+        let share = (count / n) + (if i < (count % n) { 1 } else { 0 })
+        let sub = tiles_split(screens[i], share)
+        for j in 0..sub.len() {
+            out.push(sub[j])
+        }
+    }
+    out
+}

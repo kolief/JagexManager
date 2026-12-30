@@ -1,0 +1,184 @@
+namespace jm.win32
+
+priv fn seal_vault(path: str, json: str) needs { std.sys.Fs, Win32Sys } fails { Win32Error, std.sys.IoError } {
+    std.sys.Fs.write(path, dpapi_protect(std.bytes.of_str(json))?)?
+}
+
+priv fn load_only(path: str) -> jm.core.Account needs { std.sys.Fs, Win32Sys } fails { Win32Error, jm.core.BackupError, std.sys.IoError } {
+    let accounts = vault_load(path)?
+    assert(accounts.len() == 1)
+    accounts[0].clone()
+}
+
+priv fn damaged(path: str) -> bool needs { std.sys.Fs, Win32Sys } fails { Win32Error, std.sys.IoError } {
+    try {
+        let _ = vault_load(path)?
+        false
+    } catch {
+        jm.core.BackupError { message } => message == "The saved accounts could not be read."
+        _ => ?
+    }
+}
+
+priv fn locked_out(path: str) -> bool needs { std.sys.Fs, Win32Sys } fails { Win32Error, jm.core.BackupError, std.sys.IoError } {
+    std.sys.Fs.with_lock(path, .RangeExclusive { start: 0, len: 1048576 }) {
+        try {
+            let _ = vault_load(path)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+            _ => ?
+        }
+    }?
+}
+
+priv fn id_token(claims: str) -> str {
+    "e30.${jm.core.base64url_encode(std.bytes.of_str(claims))}.sig"
+}
+
+test "vault without preferences or choices loads with none" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_vault_")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let path = tmp.join("vault.bin")?
+            for rest in [
+                "",
+                r#","Preferences":null"#,
+                r#","Preferences":{"c1":null,"c2":{}}"#,
+                r#","Choices":null"#,
+                r#","Choices":{"c1":null,"c2":7,"c3":" "}"#,
+                r#","Choices":["RuneLite"]"#,
+                r#","Choices":"RuneLite""#,
+                r#","Preferences":{"c1":{"Placement":{"Normal":{"Left":0,"Top":0,"Width":0,"Height":600},"Maximised":false},"Playtime":[null,{"Date":"2026-11-20","Seconds":0}]}}"#,
+                r#","Preferences":{"c1":{"Placement":null,"Playtime":null,"Note":"  "}}"#,
+            ] {
+                seal_vault(path, "[{\"Id\":\"u\",\"Name\":\"n\",\"SessionId\":\"s\",\"Characters\":[]$rest}]")?
+                assert load_only(path)?.preferences.len() == 0
+            }
+        }
+    }
+}
+
+test "damaged vault is reported and can be set aside" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_vault_")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let path = tmp.join("vault.bin")?
+            let none: Vec<jm.core.Account> = []
+            vault_save(path, none)?
+            let files = std.sys.Fs.list(tmp.path())?
+            assert files.len() == 1
+            let data = std.sys.Fs.read(path)?
+            let last = data.len() - 1
+            data[last] = data[last] ^ 0xFF
+            std.sys.Fs.write(path, data)?
+            assert damaged(path)?
+            std.sys.Fs.write(path, [])?
+            assert damaged(path)?
+            let aside = vault_set_aside(path, utc_stamp())?
+            assert file_exists(aside)
+            assert vault_load(path)?.len() == 0
+        }
+    }
+}
+
+test "half filled accounts count as damage" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_vault_")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let path = tmp.join("vault.bin")?
+            for json in [
+                "null",
+                "[null]",
+                r#"[{"Id":"user-1"}]"#,
+                r#"[{"Id":"u","Name":"n","SessionId":"s","Characters":[null]}]"#,
+                r#"[{"Id":"u","Name":"n","SessionId":"s","Characters":[{"accountId":"c1"}]}]"#,
+            ] {
+                seal_vault(path, json)?
+                assert damaged(path)?
+            }
+        }
+    }
+}
+
+test "a character without a name still loads" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_vault_")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let path = tmp.join("vault.bin")?
+            seal_vault(path, r#"[{"Id":"u","Name":"n","SessionId":"s","Characters":[{"accountId":"c1","displayName":""}]}]"#)?
+            assert load_only(path)?.characters.len() == 1
+        }
+    }
+}
+
+test "choices and preferences saved together are merged" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_vault_")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let path = tmp.join("vault.bin")?
+            seal_vault(path, r#"[{"Id":"u","Name":"n","SessionId":"s","Characters":[],
+                "Choices":{"c1":"RuneLite","c2":"Old School RuneScape","c3":"RuneLite"},
+                "Preferences":{"c1":{"Nickname":" Iron ","Options":"--profile=Iron","Hidden":false},"c3":{"Choice":"RuneScape 3"},"c4":{"Hidden":true},"c5":{"Nickname":"  "},"c6":{"Groups":[null," ","Main"]}}}]"#)?
+            let prefs = load_only(path)?.preferences
+            let first = prefs.lookup("c1") ?? jm.core.Preference.empty()
+            assert first.choice == .Some("RuneLite")
+            assert first.nickname == .Some("Iron")
+            assert first.options == .Some("--profile=Iron")
+            assert (prefs.lookup("c2") ?? jm.core.Preference.empty()).choice == .Some("Old School RuneScape")
+            assert (prefs.lookup("c3") ?? jm.core.Preference.empty()).choice == .Some("RuneScape 3")
+            assert (prefs.lookup("c4") ?? jm.core.Preference.empty()).hidden
+            assert !prefs.contains("c5")
+            assert (prefs.lookup("c6") ?? jm.core.Preference.empty()).groups == ["Main"]
+
+            vault_save(path, vault_load(path)?)?
+            let json = std.text.from_utf8(dpapi_unprotect(std.sys.Fs.read(path)?)?)?
+            assert !json.contains("Choices")
+        }
+    }
+}
+
+test "incomplete credentials load as none" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_vault_")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let path = tmp.join("vault.bin")?
+            let full = id_token(r#"{"sub":"u","iat":1}"#)
+            let undated = id_token(r#"{"sub":"u"}"#)
+            seal_vault(path, "[{\"Id\":\"u\",\"Name\":\"n\",\"SessionId\":\"s\",\"Characters\":[],\"Credentials\":{\"AccessToken\":\"a\",\"RefreshToken\":\"r\",\"IdToken\":\"$full\"}}]")?
+            assert load_only(path)?.credentials.is_some()
+            for held in [
+                "null",
+                "{\"AccessToken\":\"a\",\"IdToken\":\"$full\"}",
+                "{\"AccessToken\":\"a\",\"RefreshToken\":\"\",\"IdToken\":\"$full\"}",
+                "{\"AccessToken\":\"a\",\"RefreshToken\":\"r\"}",
+                "{\"AccessToken\":\"a\",\"RefreshToken\":\"r\",\"IdToken\":\"$undated\"}",
+                "{\"AccessToken\":\"a\",\"RefreshToken\":\"r\",\"IdToken\":\"not a token\"}",
+            ] {
+                seal_vault(path, "[{\"Id\":\"u\",\"Name\":\"n\",\"SessionId\":\"s\",\"Characters\":[],\"Credentials\":$held}]")?
+                assert load_only(path)?.credentials.is_none()
+            }
+        }
+    }
+}
+
+test "a locked vault is not mistaken for damage" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_vault_")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let path = tmp.join("vault.bin")?
+            let none: Vec<jm.core.Account> = []
+            vault_save(path, none)?
+            let blocked = locked_out(path)?
+            assert blocked
+            assert vault_load(path)?.len() == 0
+        }
+    }
+}

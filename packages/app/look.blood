@@ -1,0 +1,316 @@
+namespace jm.app
+
+pub const FACE_BODY: u8 = 16u8
+pub const FACE_STRONG: u8 = 17u8
+pub const FACE_HEADING: u8 = 18u8
+pub const FACE_ICON: u8 = 19u8
+pub const FACE_GAME: u8 = 20u8
+pub const FACE_ITALIC: u8 = 21u8
+pub const FACE_GAME_TAB: u8 = 22u8
+pub const FACE_GAME_SMALL: u8 = 23u8
+pub const FACE_GAME_BADGE: u8 = 24u8
+pub const FACE_GAME_ITALIC: u8 = 25u8
+pub const FACE_TIP: u8 = 26u8
+
+@derive(Copy, Eq)
+pub struct Fill {
+    pub rest: ui.Color
+    pub hover: ui.Color
+    pub pressed: ui.Color
+}
+
+@derive(Copy, Eq)
+pub struct Well {
+    pub fill: ui.Color
+    pub edge: ui.Color
+    pub base: ui.Color
+}
+
+@derive(Copy, Eq)
+pub struct Look {
+    pub back: ui.Color
+    pub card: ui.Color
+    pub stroke: ui.Color
+    pub rim: ui.Color
+    pub strong: ui.Color
+    pub text: ui.Color
+    pub quiet: ui.Color
+    pub faint: ui.Color
+    pub off: ui.Color
+    pub accent: Fill
+    pub accent_edge: ui.Color
+    pub accent_base: ui.Color
+    pub accent_text: ui.Color
+    pub accent_off: ui.Color
+    pub accent_text_off: ui.Color
+    pub button: Fill
+    pub button_edge: ui.Color
+    pub button_base: ui.Color
+    pub button_off: ui.Color
+    pub search: Well
+    pub search_hot: Well
+    pub field: Well
+    pub field_hot: Well
+    pub badge: ui.Color
+    pub badge_quiet: ui.Color
+    pub combo: Fill
+    pub combo_edge: ui.Color
+    pub check: ui.Color
+    pub grip: ui.Color
+    pub menu: ui.Color
+    pub menu_edge: ui.Color
+    pub menu_edge_rgb: u32
+    pub menu_hot: ui.Color
+    pub menu_off: ui.Color
+    pub menu_rule: ui.Color
+    pub drop: ui.Color
+    pub drop_hot: ui.Color
+    pub focus_fill: ui.Color
+    pub focus_edge: ui.Color
+    pub hinted: ui.Id
+    pub success: ui.Color
+    pub danger: ui.Color
+    pub caution: ui.Color
+    pub thumb: ui.Color
+    pub dark: bool
+    pub game: bool
+}
+
+@derive(Copy, Eq)
+pub struct Accent {
+    pub light: u32
+    pub deep: u32
+}
+
+pub const BLUE: Accent = Accent { light: 0x4CC2FFu32, deep: 0x0067C0u32 }
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+priv fn clear() -> ui.Color { ui.Color.clear() }
+
+priv fn over(base: u32, top: u32, alpha: f32) -> ui.Color {
+    let out: u32 = 0u32
+    for i in 0u32..3u32 {
+        let shift = i * 8u32
+        let b = ((base >> shift) & 255u32).to_f32()
+        let t = ((top >> shift) & 255u32).to_f32()
+        let c = std.f32.round(b + (t - b) * alpha).to_u32()
+        out = out | (c << shift)
+    }
+    rgb(out)
+}
+
+pub fn Look.runelite(game: bool) -> Look {
+    let grey = rgb(0x363636u32)
+    let medium = rgb(0x4D4D4Du32)
+    let light = rgb(0xA5A5A5u32)
+    let darker = rgb(0x1E1E1Eu32)
+    let white = rgb(0xF2F2F2u32)
+    let orange = Fill { rest: rgb(0xDC8A00u32), hover: rgb(0xF09A0Au32), pressed: rgb(0xB87400u32) }
+    let button = Fill { rest: grey, hover: rgb(0x414141u32), pressed: rgb(0x282828u32) }
+    Look {
+        back: darker
+        card: rgb(0x282828u32)
+        stroke: grey
+        rim: grey
+        strong: medium
+        text: white
+        quiet: light
+        faint: medium
+        off: over(0x282828u32, 0xFFFFFFu32, 0.3628)
+        accent: orange
+        accent_edge: over(0x282828u32, 0xFFFFFFu32, 0.0802)
+        accent_base: over(0x282828u32, 0u32, 0.14)
+        accent_text: darker
+        accent_off: medium
+        accent_text_off: light
+        button
+        button_edge: medium
+        button_base: medium
+        button_off: over(0x282828u32, 0xFFFFFFu32, 0.0419)
+        search: Well { fill: darker, edge: light, base: light }
+        field: Well { fill: darker, edge: light, base: light }
+        search_hot: Well { fill: over(0x1E1E1Eu32, 0xFFFFFFu32, 0.0824), edge: over(0x1E1E1Eu32, 0xFFFFFFu32, 0.0698), base: over(0x1E1E1Eu32, 0xFFFFFFu32, 0.5442) }
+        field_hot: Well { fill: over(0x282828u32, 0xFFFFFFu32, 0.0824), edge: over(0x282828u32, 0xFFFFFFu32, 0.0698), base: over(0x282828u32, 0xFFFFFFu32, 0.5442) }
+        badge: over(0x282828u32, 0xF2F2F2u32, 0.16)
+        badge_quiet: over(0x282828u32, 0xA5A5A5u32, 0.16)
+        combo: Fill { rest: grey, hover: over(0x282828u32, 0xFFFFFFu32, 0.0837), pressed: over(0x282828u32, 0xFFFFFFu32, 0.0326) }
+        combo_edge: grey
+        check: over(0x282828u32, 0xFFFFFFu32, 0.5442)
+        grip: light
+        menu: rgb(0x2C2C2Cu32)
+        menu_edge: rgb(0x232323u32)
+        menu_edge_rgb: 0x232323u32
+        menu_hot: over(0x2C2C2Cu32, 0xFFFFFFu32, 0.0419)
+        menu_off: over(0x2C2C2Cu32, 0xFFFFFFu32, 0.3628)
+        menu_rule: rgb(0x353535u32)
+        drop: rgb(0x282828u32)
+        drop_hot: over(0x282828u32, 0xFFFFFFu32, 0.0605)
+        focus_fill: darker
+        focus_edge: orange.rest
+        hinted: ui.Id.none()
+        success: rgb(0x37F046u32)
+        danger: rgb(0xFF5A5Au32)
+        caution: rgb(0xFFC83Du32)
+        thumb: rgb(0x999999u32)
+        dark: true
+        game
+    }
+}
+
+pub fn Look.deep(accent: Accent, game: bool) -> Look {
+    let back: u32 = 0x202020u32
+    let card: u32 = 0x2B2B2Bu32
+    let white: u32 = 0xFFFFFFu32
+    let button = Fill { rest: over(card, white, 0.0605), hover: over(card, white, 0.0837), pressed: over(card, white, 0.0326) }
+    Look {
+        back: rgb(back)
+        card: rgb(card)
+        stroke: over(card, white, 0.0698)
+        rim: over(back, white, 0.0698)
+        strong: over(card, white, 0.5442)
+        text: rgb(white)
+        quiet: over(card, white, 0.849)
+        faint: over(card, white, 0.5442)
+        off: over(card, white, 0.3628)
+        accent: Fill { rest: rgb(accent.light), hover: over(card, accent.light, 0.9), pressed: over(card, accent.light, 0.8) }
+        accent_edge: over(card, white, 0.0802)
+        accent_base: over(card, 0u32, 0.14)
+        accent_text: rgb(0u32)
+        accent_off: over(card, white, 0.1581)
+        accent_text_off: over(card, white, 0.53)
+        button
+        button_edge: over(card, white, 0.093)
+        button_base: over(card, white, 0.0698)
+        button_off: over(card, white, 0.0419)
+        search: Well { fill: over(back, white, 0.0605), edge: over(back, white, 0.0698), base: over(back, white, 0.5442) }
+        field: Well { fill: over(card, white, 0.0605), edge: over(card, white, 0.0698), base: over(card, white, 0.5442) }
+        search_hot: Well { fill: over(back, white, 0.0824), edge: over(back, white, 0.0698), base: over(back, white, 0.5442) }
+        field_hot: Well { fill: over(card, white, 0.0824), edge: over(card, white, 0.0698), base: over(card, white, 0.5442) }
+        badge: over(card, white, 0.16)
+        badge_quiet: over(card, white, 0.1258)
+        combo: button
+        combo_edge: over(card, white, 0.093)
+        check: over(card, white, 0.5442)
+        grip: over(card, white, 0.786)
+        menu: rgb(0x2C2C2Cu32)
+        menu_edge: rgb(0x232323u32)
+        menu_edge_rgb: 0x232323u32
+        menu_hot: over(0x2C2C2Cu32, white, 0.0419)
+        menu_off: over(0x2C2C2Cu32, white, 0.3628)
+        menu_rule: rgb(0x353535u32)
+        drop: rgb(0x2C2C2Cu32)
+        drop_hot: over(0x2C2C2Cu32, white, 0.0605)
+        focus_fill: over(card, 0x1E1E1Eu32, 0.7)
+        focus_edge: over(card, white, 0.0698)
+        hinted: ui.Id.none()
+        success: rgb(0x6CCB5Fu32)
+        danger: rgb(0xFF99A4u32)
+        caution: rgb(0xFCE100u32)
+        thumb: rgb(0x9A9A9Au32)
+        dark: true
+        game
+    }
+}
+
+pub fn Look.pale(accent: Accent, game: bool) -> Look {
+    let back: u32 = 0xFAFAFAu32
+    let card: u32 = 0xFEFEFEu32
+    let white: u32 = 0xFFFFFFu32
+    let button = Fill { rest: rgb(white), hover: over(card, 0xF9F9F9u32, 0.5), pressed: over(card, 0xF9F9F9u32, 0.3) }
+    Look {
+        back: rgb(back)
+        card: rgb(card)
+        stroke: over(card, 0u32, 0.0578)
+        rim: over(back, 0u32, 0.0578)
+        strong: over(card, 0u32, 0.4458)
+        text: over(card, 0u32, 0.79)
+        quiet: over(card, 0u32, 0.434)
+        faint: over(card, 0u32, 0.4458)
+        off: over(card, 0u32, 0.3614)
+        accent: Fill { rest: rgb(accent.deep), hover: over(card, accent.deep, 0.9), pressed: over(card, accent.deep, 0.8) }
+        accent_edge: over(card, white, 0.0802)
+        accent_base: over(card, 0u32, 0.4)
+        accent_text: rgb(white)
+        accent_off: over(card, 0u32, 0.2169)
+        accent_text_off: rgb(white)
+        button
+        button_edge: over(card, 0u32, 0.0578)
+        button_base: over(card, 0u32, 0.1622)
+        button_off: over(card, 0xF9F9F9u32, 0.3)
+        search: Well { fill: over(back, white, 0.7), edge: over(back, 0u32, 0.0578), base: over(back, 0u32, 0.4458) }
+        field: Well { fill: over(card, white, 0.7), edge: over(card, 0u32, 0.0578), base: over(card, 0u32, 0.4458) }
+        search_hot: Well { fill: over(back, 0xF9F9F9u32, 0.502), edge: over(back, 0u32, 0.0578), base: over(back, 0u32, 0.4458) }
+        field_hot: Well { fill: over(card, 0xF9F9F9u32, 0.502), edge: over(card, 0u32, 0.0578), base: over(card, 0u32, 0.4458) }
+        badge: over(card, 0u32, 0.1433)
+        badge_quiet: over(card, 0u32, 0.097)
+        combo: button
+        combo_edge: over(card, 0u32, 0.0578)
+        check: over(card, 0u32, 0.4458)
+        grip: over(card, 0u32, 0.6063)
+        menu: rgb(0xF9F9F9u32)
+        menu_edge: rgb(0xEAEAEAu32)
+        menu_edge_rgb: 0xEAEAEAu32
+        menu_hot: over(0xF9F9F9u32, 0u32, 0.0241)
+        menu_off: over(0xF9F9F9u32, 0u32, 0.3614)
+        menu_rule: over(0xF9F9F9u32, 0u32, 0.0578)
+        drop: rgb(0xF9F9F9u32)
+        drop_hot: over(0xF9F9F9u32, 0u32, 0.0373)
+        focus_fill: rgb(white)
+        focus_edge: over(card, 0u32, 0.0578)
+        hinted: ui.Id.none()
+        success: rgb(0x0F7B0Fu32)
+        danger: rgb(0xC42B1Cu32)
+        caution: rgb(0x9D5D00u32)
+        thumb: rgb(0x8A8A8Au32)
+        dark: false
+        game
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Body
+    Strong
+    Name
+    Small
+    Badge
+    Tab
+    Heading
+    Italic
+}
+
+pub fn Look.line(l: Look, k: Kind) -> f32 {
+    match k {
+        .Body | .Italic | .Strong => if l.game { 16.0 } else { 16.939 }
+        .Name => if l.game { 16.0 } else { 19.359 }
+        .Small => if l.game { 13.0 } else { 14.52 }
+        .Badge => if l.game { 10.0 } else { 12.1 }
+        .Tab => if l.game { 24.0 } else { 26.96 }
+        .Heading => if l.game { 16.0 } else { 18.872 }
+    }
+}
+
+pub fn Look.font(l: Look, k: Kind) -> ui.Font {
+    let (size, face): (f32, u8) = if l.game {
+        match k {
+            .Small => (12.0, FACE_GAME_SMALL)
+            .Badge => (10.0, FACE_GAME_BADGE)
+            .Tab => (24.0, FACE_GAME_TAB)
+            .Italic => (16.0, FACE_GAME_ITALIC)
+            _ => (16.0, FACE_GAME)
+        }
+    } else {
+        match k {
+            .Body => (14.0, FACE_BODY)
+            .Italic => (14.0, FACE_ITALIC)
+            .Strong => (14.0, FACE_STRONG)
+            .Name => (16.0, FACE_STRONG)
+            .Small => (12.0, FACE_BODY)
+            .Badge => (10.0, FACE_STRONG)
+            .Tab => (20.0, FACE_HEADING)
+            .Heading => (14.0, FACE_HEADING)
+        }
+    }
+    ui.Font.sized(size, face)
+}

@@ -1,0 +1,703 @@
+namespace jm.core
+
+priv const NOW: i64 = 1_800_000_000
+priv const DAY: i64 = 86400
+
+priv fn plain(id: str, name: str) -> Character {
+    Character { id: id.clone(), name: name.clone(), membership: .None }
+}
+
+priv fn ending(id: str, name: str, ends: i64, renews: bool) -> Character {
+    Character {
+        id: id.clone()
+        name: name.clone()
+        membership: .Some(Membership { ends_unix: .Some(ends), renews: renews })
+    }
+}
+
+priv fn person(id: str, name: str, session: str, characters: Vec<Character>) -> Account {
+    Account {
+        id: id.clone()
+        name: name.clone()
+        session_id: session.clone()
+        characters: characters.clone()
+        preferences: Map.new()
+        credentials: .None
+    }
+}
+
+priv fn player() -> Account {
+    person("user-1", "Player", "session-1", [plain("c1", "Main"), plain("c2", "Alt")])
+}
+
+priv fn other() -> Account {
+    person("user-2", "Other", "session-2", [plain("c3", "Third")])
+}
+
+priv fn with_player() -> Roster {
+    let r = Roster.new()
+    r.add_account(player())
+    r
+}
+
+priv fn with_both() -> Roster {
+    let r = with_player()
+    r.add_account(other())
+    r
+}
+
+priv fn utc_now() -> Local {
+    Local { now_unix: NOW, zone: Zone.fixed(0) }
+}
+
+priv fn saved(r: Roster) -> Vec<Account> {
+    accounts_from_json(accounts_to_json(r.to_accounts())) catch { BackupError { .. } => [] }
+}
+
+priv fn stored(r: Roster, char_id: str) -> Preference {
+    for a in saved(r) {
+        if a.preferences.lookup(char_id) is .Some(p) {
+            return p
+        }
+    }
+    Preference.empty()
+}
+
+priv fn row(r: Roster, char_id: str) -> CharacterView {
+    for a in r.account_views(utc_now()) {
+        for c in a.characters {
+            if c.id == char_id {
+                return c.clone()
+            }
+        }
+    }
+    assert(false)
+    r.account_views(utc_now())[0].characters[0].clone()
+}
+
+priv fn shown_names(r: Roster, idx: u64) -> str {
+    let out: Vec<str> = []
+    for c in r.account_view(idx, utc_now()).characters {
+        out.push(c.name.clone())
+    }
+    std.text.join(out, ",")
+}
+
+priv fn account_names(r: Roster) -> str {
+    let out: Vec<str> = []
+    for a in r.accounts {
+        out.push(a.account.name.clone())
+    }
+    std.text.join(out, ",")
+}
+
+priv fn picked(r: Roster, seats: Vec<(str, str)>) -> str {
+    let out: Vec<str> = []
+    for (_, id) in seats {
+        out.push(row(r, id).name.clone())
+    }
+    std.text.join(out, ",")
+}
+
+priv fn swap_characters(mut r: Roster, characters: Vec<Character>) -> Refresh {
+    let session = r.accounts[0].account.session_id.clone()
+    r.apply_refresh("user-1", session, .Ok(characters.clone()))
+}
+
+test "loads what was saved" {
+    let r = with_player()
+    let again = Roster.from_accounts(saved(r))
+    assert(again.accounts.len() == 1)
+    assert(again.accounts[0].account.name == "Player")
+    assert(shown_names(again, 0) == "Main,Alt")
+}
+
+test "signing in again renews the stored account" {
+    let r = with_player()
+    r.accounts[0].expired = true
+    let renewed = player()
+    renewed.session_id = "session-2"
+    r.add_account(renewed)
+    assert(r.accounts.len() == 1)
+    assert(!r.accounts[0].expired)
+    assert(saved(r)[0].session_id == "session-2")
+}
+
+test "chosen client is remembered per character" {
+    let r = with_player()
+    r.set_choice("user-1", "c1", .Some("RuneScape 3"))
+    assert(row(r, "c1").choice == .Some("RuneScape 3"))
+    assert(row(r, "c2").choice is .None)
+    assert(stored(r, "c1").choice == .Some("RuneScape 3"))
+    r.set_choice("user-1", "c1", .None)
+    assert(row(r, "c1").choice is .None)
+    assert(saved(r)[0].preferences.is_empty())
+}
+
+test "chosen client survives refresh and signing in again" {
+    let r = with_player()
+    r.set_choice("user-1", "c1", .Some("Old School RuneScape"))
+    let _ = swap_characters(mut r, [plain("c2", "Alt"), plain("c1", "Main")])
+    let renewed = player()
+    renewed.session_id = "session-2"
+    r.add_account(renewed)
+    assert(row(r, "c1").choice == .Some("Old School RuneScape"))
+    assert(saved(r)[0].session_id == "session-2")
+    assert(stored(r, "c1").choice == .Some("Old School RuneScape"))
+}
+
+test "preferences survive refresh and signing in again" {
+    let r = with_player()
+    r.set_nickname("user-1", "c1", .Some("  Iron  "))
+    r.set_launch("user-1", "c1", .Some("--profile=Iron"), "RuneLite")
+    r.set_hidden("user-1", "c2", true)
+    let _ = swap_characters(mut r, [plain("c2", "Alt"), plain("c1", "Main")])
+    let renewed = player()
+    renewed.session_id = "session-2"
+    r.add_account(renewed)
+    let expected = Preference.empty()
+    expected.choice = .Some("RuneLite")
+    expected.nickname = .Some("Iron")
+    expected.options = .Some("--profile=Iron")
+    assert(stored(r, "c1") == expected)
+    assert(stored(r, "c2").hidden)
+    assert(row(r, "c1").name == "Iron")
+}
+
+test "a refresh that returns no characters keeps their preferences" {
+    for body in ["[]", "[{\"displayName\":\"No id\"}]"] {
+        let r = with_player()
+        r.set_nickname("user-1", "c1", .Some("Iron"))
+        r.set_choice("user-1", "c2", .Some("Old School RuneScape"))
+        let none = parse_characters_json(body)?
+        assert(none.is_empty())
+        let _ = swap_characters(mut r, none)
+        assert(shown_names(r, 0) == "")
+        let _ = swap_characters(mut r, player().characters)
+        assert(row(r, "c1").name == "Iron")
+        assert(row(r, "c2").choice == .Some("Old School RuneScape"))
+    }
+}
+
+test "preferences of characters that left are dropped when signing in again" {
+    let r = with_player()
+    r.set_nickname("user-1", "c1", .Some("Iron"))
+    r.set_nickname("user-1", "c2", .Some("Pure"))
+    let _ = swap_characters(mut r, [plain("c2", "Alt")])
+    assert(saved(r)[0].preferences.keys() == ["c1", "c2"])
+    r.add_account(person("user-1", "Player", "session-1", [plain("c2", "Alt")]))
+    assert(saved(r)[0].preferences.keys() == ["c2"])
+}
+
+test "changes to a character that left are ignored" {
+    let r = with_player()
+    r.add_account(person("user-1", "Player", "session-1", [plain("c2", "Alt")]))
+    r.set_choice("user-1", "c1", .Some("Old School RuneScape"))
+    r.set_nickname("user-1", "c1", .Some("Iron"))
+    assert(saved(r)[0].preferences.is_empty())
+}
+
+test "clearing every preference forgets the character" {
+    let r = with_player()
+    r.set_nickname("user-1", "c1", .Some("Iron"))
+    r.set_launch("user-1", "c1", .Some("--profile=Iron"), "RuneLite")
+    r.set_hidden("user-1", "c1", true)
+    r.set_nickname("user-1", "c1", .Some(" "))
+    r.set_launch("user-1", "c1", .Some(""), "RuneLite")
+    r.set_hidden("user-1", "c1", false)
+    r.set_choice("user-1", "c1", .None)
+    assert(saved(r)[0].preferences.is_empty())
+    assert(row(r, "c1").name == "Main")
+}
+
+test "launch options stay with the client they were set for" {
+    let r = with_player()
+    r.set_launch("user-1", "c1", .Some("--profile=Iron"), "RuneLite")
+    assert(row(r, "c1").choice == .Some("RuneLite"))
+    r.set_choice("user-1", "c1", .Some("RuneLite"))
+    assert(row(r, "c1").options == .Some("--profile=Iron"))
+    r.set_choice("user-1", "c1", .Some("Old School RuneScape"))
+    assert(row(r, "c1").options is .None)
+    assert(stored(r, "c1").choice == .Some("Old School RuneScape"))
+}
+
+test "clearing options keeps the chosen client" {
+    let r = with_player()
+    r.set_choice("user-1", "c1", .Some("Old School RuneScape"))
+    r.set_launch("user-1", "c1", .Some("  "), "RuneLite")
+    assert(row(r, "c1").choice == .Some("Old School RuneScape"))
+}
+
+test "renaming to the real name clears the nickname" {
+    let r = with_player()
+    r.set_nickname("user-1", "c1", .Some("Iron"))
+    r.set_nickname("user-1", "c1", .Some(" Main "))
+    assert(row(r, "c1").nickname is .None)
+    assert(row(r, "c1").detail is .None)
+    assert(saved(r)[0].preferences.is_empty())
+}
+
+test "choices of clients no longer offered are dropped" {
+    let r = with_player()
+    r.add_account(person("user-2", "Second", "session-1", [plain("c9", "Other")]))
+    r.set_launch("user-1", "c1", .Some("--x"), "hdos")
+    r.set_choice("user-1", "c2", .Some("Old School RuneScape"))
+    r.set_choice("user-2", "c9", .Some("hdos"))
+    assert(r.prune(["RuneLite", "Old School RuneScape"]))
+    assert(row(r, "c1").choice is .None && row(r, "c1").options is .None)
+    assert(row(r, "c2").choice == .Some("Old School RuneScape"))
+    assert(row(r, "c9").choice is .None)
+    assert(saved(r)[1].preferences.is_empty())
+}
+
+test "keeping every choice changes nothing" {
+    let r = with_player()
+    r.set_choice("user-1", "c1", .Some("Old School RuneScape"))
+    let before = accounts_to_json(r.to_accounts())
+    assert(!r.prune(["RuneLite", "Old School RuneScape"]))
+    assert(accounts_to_json(r.to_accounts()) == before)
+}
+
+test "removing forgets the account" {
+    let r = with_player()
+    r.add_account(person("user-2", "Other", "session-1", [plain("c1", "Main")]))
+    assert(r.remove_account("user-1"))
+    assert(account_names(r) == "Other")
+    assert(saved(r)[0].id == "user-2")
+}
+
+priv fn three_accounts() -> Roster {
+    let r = with_player()
+    r.add_account(person("user-2", "Second", "s", []))
+    r.add_account(person("user-3", "Third", "s", []))
+    r
+}
+
+test "moved accounts keep their order once saved" {
+    let r = three_accounts()
+    assert(r.move_to("user-1", 2))
+    assert(account_names(r) == "Second,Third,Player")
+    assert(saved(r)[0].id == "user-2" && saved(r)[2].id == "user-1")
+}
+
+test "moving past an end stops at that end" {
+    let up = three_accounts()
+    assert(up.move_to("user-2", -5))
+    assert(account_names(up) == "Second,Player,Third")
+    let down = three_accounts()
+    assert(down.move_to("user-2", 99))
+    assert(account_names(down) == "Player,Third,Second")
+}
+
+test "moving to where it already is reports no move" {
+    let r = three_accounts()
+    assert(!r.move_to("user-1", 0))
+    assert(!r.move_to("user-1", -5))
+    assert(account_names(r) == "Player,Second,Third")
+}
+
+test "moving an account that is not listed does nothing" {
+    let r = Roster.new()
+    assert(!r.move_to("user-9", 0))
+    r.add_account(player())
+    assert(!r.move_to("user-9", 0))
+    assert(account_names(r) == "Player")
+}
+
+test "refresh picks up changed characters" {
+    let r = with_player()
+    let result = swap_characters(mut r, [plain("c2", "Alt"), plain("c1", "Renamed"), plain("c3", "New")])
+    assert(result == Refresh { reached: true, changed: true })
+    assert(shown_names(r, 0) == "Alt,Renamed,New")
+    assert(swap_characters(mut r, r.accounts[0].account.characters.clone()) == Refresh { reached: true, changed: false })
+}
+
+test "only a rejected session expires the account" {
+    for (status, expired) in [(401u16, true), (403u16, true), (503u16, false), (0u16, false)] {
+        let r = with_player()
+        let result = r.apply_refresh("user-1", "session-1", .Err(JagexError { message: "x", status: status }))
+        assert(result.reached == expired)
+        assert(r.accounts[0].expired == expired)
+        assert(r.accounts[0].account.characters.len() == 2)
+    }
+}
+
+test "refresh clears expiry once the session works" {
+    let r = with_player()
+    r.accounts[0].expired = true
+    let _ = swap_characters(mut r, player().characters)
+    assert(!r.accounts[0].expired)
+}
+
+test "answer about a replaced session is ignored" {
+    let r = with_player()
+    let renewed = player()
+    renewed.session_id = "session-2"
+    r.add_account(renewed)
+    let result = r.apply_refresh("user-1", "session-1", .Err(JagexError { message: "x", status: 401 }))
+    assert(result == Refresh { reached: true, changed: false })
+    assert(!r.accounts[0].expired)
+}
+
+test "running client survives refresh and signing in again" {
+    let r = with_player()
+    r.attach("c1", NOW)
+    let _ = swap_characters(mut r, [plain("c2", "Alt"), plain("c1", "Main")])
+    r.add_account(player())
+    assert(row(r, "c1").running)
+}
+
+test "a character that leaves is no longer running" {
+    let r = with_player()
+    r.attach("c1", NOW)
+    r.set_levels("Main", .Some(Levels { total: 32, combat: .None }))
+    let _ = swap_characters(mut r, [plain("c2", "Alt")])
+    assert(r.running_rows().is_empty())
+    assert(r.levels.is_empty())
+}
+
+test "sorting by last played waits until arranged" {
+    let r = with_player()
+    r.set_sort(.Played)
+    assert(shown_names(r, 0) == "Main,Alt")
+    r.stamp_played("user-1", "c2", NOW)
+    assert(shown_names(r, 0) == "Main,Alt")
+    r.arrange()
+    assert(shown_names(r, 0) == "Alt,Main")
+    r.set_nickname("user-1", "c1", .Some("Boss"))
+    assert(shown_names(r, 0) == "Alt,Boss")
+    r.set_sort(.Jagex)
+    assert(shown_names(r, 0) == "Boss,Alt")
+}
+
+test "accounts loaded for last played start sorted" {
+    let r = with_player()
+    r.stamp_played("user-1", "c2", NOW)
+    let again = Roster.from_accounts(saved(r))
+    again.set_sort(.Played)
+    assert(shown_names(again, 0) == "Alt,Main")
+}
+
+test "new characters join the end when sorted by last played" {
+    let r = with_player()
+    r.stamp_played("user-1", "c2", NOW)
+    r.set_sort(.Played)
+    let _ = swap_characters(mut r, [plain("c0", "Fresh"), plain("c1", "Main"), plain("c2", "Alt")])
+    assert(shown_names(r, 0) == "Alt,Main,Fresh")
+}
+
+test "group order and name ignore the sort" {
+    let a = player()
+    let first = Preference.empty()
+    first.groups = ["bossing"]
+    let second = Preference.empty()
+    second.groups = ["Bossing"]
+    second.played_unix = .Some(NOW)
+    a.preferences.insert("c1", first)
+    a.preferences.insert("c2", second)
+    let r = Roster.new()
+    r.add_account(a)
+    r.set_sort(.Played)
+    let groups = r.groups()
+    assert(groups.len() == 1)
+    assert(groups[0].name == "bossing")
+    assert(groups[0].character_names == ["Main", "Alt"])
+}
+
+test "joining uses the group's existing name" {
+    let r = with_player()
+    r.join_group("user-1", "c1", "Bossing")
+    r.join_group("user-1", "c2", "BOSSING")
+    assert(row(r, "c2").groups == ["Bossing"])
+    r.leave_group("user-1", "c2", "bossing")
+    r.join_group("user-1", "c2", "bossing ")
+    assert(row(r, "c2").groups == ["Bossing"])
+}
+
+test "groups offer only characters that can start" {
+    let r = with_player()
+    r.join_group("user-1", "c1", "Main")
+    r.join_group("user-1", "c2", "Main")
+    r.busy.insert("c1")
+    assert(picked(r, r.groups()[0].playable) == "Alt")
+    r.attach("c2", NOW)
+    assert(r.groups()[0].playable.is_empty())
+    assert(picked(r, r.groups()[0].running) == "Alt")
+}
+
+test "play all for an account skips characters the search hides" {
+    let r = with_player()
+    r.set_search("alt")
+    assert(picked(r, r.account_view(0, utc_now()).playable) == "Alt")
+}
+
+test "an account whose characters are all hidden is not matched by name" {
+    let r = with_player()
+    r.set_hidden("user-1", "c1", true)
+    r.set_hidden("user-1", "c2", true)
+    r.set_search("player")
+    assert(!r.account_view(0, utc_now()).matched)
+    assert(!r.matched())
+}
+
+test "search appears once there are enough characters" {
+    let r = with_player()
+    assert(!r.searchable())
+    r.add_account(person("user-2", "Other", "s", [plain("c3", "A"), plain("c4", "B"), plain("c5", "C"), plain("c6", "D")]))
+    assert(r.searchable())
+    assert(r.remove_account("user-2"))
+    r.set_search("a")
+    assert(r.searchable())
+}
+
+test "renaming during a search changes what was found" {
+    let r = with_player()
+    r.set_search("boss")
+    assert(!r.matched())
+    r.set_nickname("user-1", "c1", .Some("Boss"))
+    assert(r.matched())
+}
+
+test "warning names each lapsing membership once" {
+    let r = Roster.new()
+    r.add_account(person("user-1", "Player", "s", [
+        ending("c1", "Main", NOW + DAY * 3 / 2, false),
+        ending("c2", "Alt", NOW + DAY * 3 / 2, true),
+        ending("c3", "Third", NOW + DAY * 20, false),
+    ]))
+    assert(r.take_membership_warning(NOW) == .Some("Membership for Main ends in 2 days and will not renew."))
+    assert(r.take_membership_warning(NOW) is .None)
+}
+
+test "warning lists several memberships together" {
+    let r = Roster.new()
+    let soon = NOW + DAY * 2
+    r.add_account(person("user-1", "Player", "s", [ending("c1", "Main", soon, false), ending("c2", "Alt", soon, false)]))
+    r.add_account(person("user-2", "Other", "s", [ending("c3", "Third", soon, false)]))
+    assert(r.take_membership_warning(NOW) == .Some("Memberships for Main, Alt and Third end within 3 days and will not renew."))
+}
+
+test "warning skips hidden characters and ended sessions" {
+    let r = Roster.new()
+    let soon = NOW + DAY * 2
+    r.add_account(person("user-1", "Player", "s", [ending("c1", "Main", soon, false), ending("c2", "Alt", soon, false)]))
+    r.add_account(person("user-2", "Other", "s", [ending("c3", "Third", soon, false)]))
+    r.set_hidden("user-1", "c2", true)
+    r.accounts[1].expired = true
+    assert(r.take_membership_warning(NOW) == .Some("Membership for Main ends in 2 days and will not renew."))
+}
+
+priv fn lapsing_roster(count: u64) -> Roster {
+    let characters: Vec<Character> = []
+    for i in 1..(count + 1) {
+        characters.push(ending("c$i", "Char $i", NOW + DAY * 2, false))
+    }
+    let r = Roster.new()
+    r.add_account(person("user-1", "Player", "s", characters))
+    r
+}
+
+test "warning shortens a long list and names four in full" {
+    let five = lapsing_roster(5)
+    assert(five.take_membership_warning(NOW) == .Some("Memberships for Char 1, Char 2, Char 3 and 2 others end within 3 days and will not renew."))
+    let four = lapsing_roster(4)
+    assert(four.take_membership_warning(NOW) == .Some("Memberships for Char 1, Char 2, Char 3 and Char 4 end within 3 days and will not renew."))
+}
+
+test "groups gather characters from every account" {
+    let r = with_both()
+    r.join_group("user-1", "c2", "Bossing")
+    r.join_group("user-2", "c3", "bossing ")
+    let groups = r.groups()
+    assert(groups.len() == 1)
+    assert(groups[0].name == "Bossing")
+    assert(groups[0].character_names == ["Alt", "Third"])
+    assert(groups[0].detail == "Alt · Third")
+    assert(Roster.from_accounts(saved(r)).groups()[0].character_names == ["Alt", "Third"])
+}
+
+test "leaving the last member ends the group" {
+    let r = with_player()
+    r.join_group("user-1", "c2", "Skilling")
+    r.leave_group("user-1", "c2", "SKILLING")
+    assert(r.groups().is_empty())
+    assert(row(r, "c2").groups.is_empty())
+    assert(saved(r)[0].preferences.is_empty())
+}
+
+test "renaming a group into another joins them" {
+    let r = with_player()
+    r.join_group("user-1", "c1", "Main")
+    r.join_group("user-1", "c2", "Alts")
+    r.rename_group("Alts", "Main")
+    assert(r.groups().len() == 1)
+    assert(r.groups()[0].character_names == ["Main", "Alt"])
+}
+
+test "renaming into an existing group keeps its name" {
+    let r = with_player()
+    r.join_group("user-1", "c1", "Main")
+    r.join_group("user-1", "c2", "Alts")
+    assert(r.retitle_group("Alts", " MAIN ") == "Main")
+    assert(row(r, "c2").groups == ["Main"])
+}
+
+test "renaming a group can change its case" {
+    let r = with_player()
+    r.join_group("user-1", "c1", "main")
+    assert(r.retitle_group("main", "Main") == "Main")
+    assert(r.groups()[0].name == "Main")
+}
+
+test "deleting a group keeps its characters" {
+    let r = with_player()
+    r.join_group("user-1", "c1", "Main")
+    r.join_group("user-1", "c1", "Other")
+    assert(r.delete_group("Main"))
+    assert(row(r, "c1").groups == ["Other"])
+    assert(r.accounts[0].account.characters.len() == 2)
+}
+
+test "deleted group can be joined again" {
+    let r = with_both()
+    r.join_group("user-1", "c2", "Mixed")
+    r.join_group("user-2", "c3", "Mixed")
+    assert(r.members("mixed") == [("user-1", "c2"), ("user-2", "c3")])
+    assert(r.delete_group("Mixed"))
+    assert(r.groups().is_empty())
+    assert(r.undo_delete_group())
+    assert(r.groups()[0].character_names == ["Alt", "Third"])
+}
+
+test "groups follow renamed characters" {
+    let r = with_player()
+    r.join_group("user-1", "c1", "Main")
+    r.set_nickname("user-1", "c1", .Some("Boss"))
+    assert(r.groups()[0].detail == "Boss")
+}
+
+test "moving accounts keeps groups in account order" {
+    let r = with_both()
+    r.join_group("user-1", "c1", "Mixed")
+    r.join_group("user-2", "c3", "Mixed")
+    assert(r.move_to("user-2", 0))
+    assert(r.groups()[0].character_names == ["Third", "Main"])
+}
+
+test "search shows matching characters even when hidden" {
+    let r = with_both()
+    r.set_hidden("user-1", "c2", true)
+    assert(!row(r, "c2").visible)
+    r.set_search(" al ")
+    assert(row(r, "c2").visible)
+    assert(!row(r, "c1").visible)
+    assert(r.account_view(0, utc_now()).matched)
+    assert(!r.account_view(1, utc_now()).matched)
+    assert(!r.account_view(0, utc_now()).hidden_offered)
+    assert(r.matched())
+    r.set_search("")
+    assert(!row(r, "c2").visible)
+    assert(r.account_view(1, utc_now()).matched)
+}
+
+test "search by account name shows its listed characters" {
+    let r = with_player()
+    r.set_hidden("user-1", "c2", true)
+    r.set_search("play")
+    assert(row(r, "c1").visible)
+    assert(!row(r, "c2").visible)
+}
+
+test "search with no match finds nothing" {
+    let r = with_player()
+    r.set_search("zezima")
+    assert(!r.matched())
+    assert(!r.account_view(0, utc_now()).matched)
+}
+
+test "accounts added during a search are filtered" {
+    let r = Roster.new()
+    r.set_search("third")
+    r.add_account(player())
+    r.add_account(other())
+    assert(!r.account_view(0, utc_now()).matched)
+    assert(r.account_view(1, utc_now()).matched)
+}
+
+test "groups are offered only outside a search" {
+    let r = with_player()
+    assert(!r.groups_offered())
+    r.join_group("user-1", "c1", "Main")
+    assert(r.groups_offered())
+    r.set_search("main")
+    assert(!r.groups_offered())
+}
+
+test "import applies choices and keeps history" {
+    let a = player()
+    let old = Preference.empty()
+    old.nickname = .Some("Old")
+    old.played_unix = .Some(NOW)
+    old.note = .Some("old note")
+    a.preferences.insert("c1", old)
+    let r = Roster.new()
+    r.add_account(a)
+    let fresh = Preference.empty()
+    fresh.nickname = .Some("New")
+    fresh.groups = ["Bossing"]
+    let chosen: Map<str, Preference> = Map.new()
+    chosen.insert("c1", fresh.clone())
+    chosen.insert("elsewhere", fresh)
+    assert(r.import(chosen) == 1)
+    assert(row(r, "c1").name == "New")
+    assert(row(r, "c1").note is .None)
+    assert(row(r, "c1").played_unix == .Some(NOW))
+    assert(r.groups()[0].name == "Bossing")
+}
+
+test "finds characters by id or name" {
+    let r = with_player()
+    r.set_nickname("user-1", "c2", .Some("Skiller"))
+    assert(r.find_character("c1") == .Some(("user-1", "c1")))
+    assert(r.find_character("MAIN") == .Some(("user-1", "c1")))
+    assert(r.find_character("skiller") == .Some(("user-1", "c2")))
+    assert(r.find_character("Alt") == .Some(("user-1", "c2")))
+    assert(r.find_character("Nobody") is .None)
+}
+
+test "finds groups ignoring case" {
+    let r = with_player()
+    r.join_group("user-1", "c1", "Bossing")
+    assert(r.find_group("bossing") is .Some(_))
+    assert(r.find_group("Skilling") is .None)
+}
+
+test "recent lists shown characters by last played" {
+    let r = Roster.new()
+    r.add_account(person("user-1", "Player", "s", [plain("c1", "Main"), plain("c2", "Alt"), plain("c4", "Hidden"), plain("c5", "Never")]))
+    r.stamp_played("user-1", "c1", NOW - 2 * DAY)
+    r.stamp_played("user-1", "c2", NOW)
+    r.stamp_played("user-1", "c4", NOW)
+    r.set_hidden("user-1", "c4", true)
+    assert(picked(r, r.recent()) == "Alt,Main")
+}
+
+test "notes are saved and searched" {
+    let r = with_player()
+    r.set_note("user-1", "c2", .Some("  quest cape  "))
+    r.set_search("cape")
+    assert(row(r, "c2").note == .Some("quest cape"))
+    assert(stored(r, "c2").note == .Some("quest cape"))
+    assert(row(r, "c2").visible)
+    assert(!row(r, "c1").visible)
+}
+
+test "names and groups ignore case beyond ASCII" {
+    let r = with_player()
+    r.set_nickname("user-1", "c1", .Some("Ångström"))
+    assert(r.find_character("ÅNGSTRÖM") is .Some(_))
+    r.set_search("ÅNG")
+    assert(row(r, "c1").visible)
+    assert(order_text("Zed", "_x") is .Less)
+    assert(order_text("apple", "Banana") is .Less)
+}

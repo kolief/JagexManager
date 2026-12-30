@@ -1,0 +1,403 @@
+namespace jm.core
+
+priv fn sample_known() -> Vec<Program> {
+    known_programs("C:\\Users\\Test\\AppData\\Local", "C:\\Program Files (x86)")
+}
+
+priv fn make_str_of_len(ch: str, count: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < count {
+        out.push(ch)
+        i += 1
+    }
+    out
+}
+
+test "preference clean, tidy, fits, and is_none" {
+    assert(clean_str("   ") is .None)
+    assert(clean_str("  hello  ") == .Some("hello"))
+    assert(clean_opt(.None) is .None)
+    assert(clean_opt(.Some(" \t\n ")) is .None)
+    assert(clean_opt(.Some("  RuneLite ")) == .Some("RuneLite"))
+
+    let empty: Preference = Preference.empty()
+    assert(Preference.is_none(empty))
+    assert(Preference.fits(empty))
+
+    let dirty: Preference = Preference {
+        choice: .Some("  RuneLite  ")
+        nickname: .Some("   ")
+        options: .Some("  --debug ")
+        hidden: false
+        played_unix: .Some(1700000000)
+        groups: ["  Zeta ", "alpha", "ALPHA", "   ", "Beta"]
+        note: .Some("  main account ")
+        placement: .Some(Placement {
+            normal: Area { left: 10, top: 20, width: 0, height: 600 }
+            maximised: false
+        })
+        playtime: [
+            PlayDay { year: 2026, month: 5, day: 1, seconds: 0 },
+            PlayDay { year: 2026, month: 5, day: 2, seconds: -5 },
+            PlayDay { year: 2026, month: 5, day: 3, seconds: 3600 },
+        ]
+    }
+    let tidy: Preference = Preference.tidy(dirty)
+    assert(tidy.choice == .Some("RuneLite"))
+    assert(tidy.nickname is .None)
+    assert(tidy.options == .Some("--debug"))
+    assert(tidy.note == .Some("main account"))
+    assert(tidy.groups.len() == 3)
+    assert(tidy.groups[0] == "alpha")
+    assert(tidy.groups[1] == "Beta")
+    assert(tidy.groups[2] == "Zeta")
+    assert(tidy.placement is .None)
+    assert(tidy.playtime.len() == 1)
+    assert(tidy.playtime[0].seconds == 3600)
+    assert(!Preference.is_none(tidy))
+    assert(Preference.fits(tidy))
+
+    let with_pl: Preference = Preference.empty()
+    with_pl.placement = .Some(Placement {
+        normal: Area { left: 10, top: 20, width: 800, height: 600 }
+        maximised: true
+    })
+    assert(Preference.tidy(with_pl).placement is .Some(_))
+
+    let too_long_nick: Preference = Preference.empty()
+    too_long_nick.nickname = .Some(make_str_of_len("a", NICKNAME_LIMIT + 1))
+    assert(!Preference.fits(too_long_nick))
+
+    let exact_nick: Preference = Preference.empty()
+    exact_nick.nickname = .Some(make_str_of_len("a", NICKNAME_LIMIT))
+    assert(Preference.fits(exact_nick))
+
+    let too_long_group: Preference = Preference.empty()
+    too_long_group.groups = [make_str_of_len("g", GROUP_LIMIT + 1)]
+    assert(!Preference.fits(too_long_group))
+
+    let too_long_note: Preference = Preference.empty()
+    too_long_note.note = .Some(make_str_of_len("n", NOTE_LIMIT + 1))
+    assert(!Preference.fits(too_long_note))
+
+    let too_long_opts: Preference = Preference.empty()
+    too_long_opts.options = .Some(make_str_of_len("x", OPTIONS_LIMIT + 1))
+    assert(!Preference.fits(too_long_opts))
+}
+
+test "iso date and unix iso8601 formatting and parsing" {
+    assert(format_iso_date(2026, 2, 5) == "2026-02-05")
+    assert(parse_iso_date("2026-02-05") == .Some((2026, 2, 5)))
+    assert(parse_iso_date("2024-02-29") == .Some((2024, 2, 29)))
+    assert(parse_iso_date("2025-02-29") is .None)
+    assert(parse_iso_date("2025-13-01") is .None)
+    assert(parse_iso_date("2025-00-10") is .None)
+    assert(parse_iso_date("bad") is .None)
+
+    assert(format_moment(0, 0) == "1970-01-01T00:00:00+00:00")
+    assert(moment_secs("1970-01-01T00:00:00Z") == .Some(0))
+
+    let ts: i64 = 1793916300
+    let iso: str = format_moment(ts, 0)
+    assert(moment_secs(iso) == .Some(ts))
+    assert(moment_secs("2026-11-06T22:05:00.1234567+00:00") == moment_secs("2026-11-06T22:05:00Z"))
+    assert(moment_secs("2026-11-06T23:05:00+01:00") == moment_secs("2026-11-06T22:05:00Z"))
+    assert(moment_secs("2026-11-06T17:05:00-05:00") == moment_secs("2026-11-06T22:05:00Z"))
+    assert(moment_secs("not-a-timestamp") is .None)
+}
+
+test "accounts json round-trip and legacy Choices migration" {
+    let prefs: Map<str, Preference> = Map.new()
+    prefs.insert("char-1", Preference {
+        choice: .Some("RuneLite")
+        nickname: .Some("Main")
+        options: .Some("--scale=2")
+        hidden: false
+        played_unix: .Some(1760000000)
+        groups: ["Bossing", "Mains"]
+        note: .Some("Quest cape")
+        placement: .Some(Placement {
+            normal: Area { left: 100, top: 50, width: 1280, height: 720 }
+            maximised: true
+        })
+        playtime: [PlayDay { year: 2026, month: 11, day: 6, seconds: 5400 }]
+    })
+
+    let acc: Account = Account {
+        id: "acc-1"
+        name: "PlayerOne"
+        session_id: "sess-xyz"
+        characters: [
+            Character {
+                id: "char-1"
+                name: "Zezima"
+                membership: .Some(Membership { ends_unix: .Some(1800000000), renews: true })
+            }
+        ]
+        preferences: prefs
+        credentials: .Some(Credentials {
+            access_token: "at-1"
+            refresh_token: "rt-1"
+            id_token: make_jwt("{\"sub\":\"acc-1\",\"iat\":100}")
+        })
+    }
+
+    let json: str = accounts_to_json([acc.clone()])
+    assert(json.contains("\"accountId\":\"char-1\""))
+    assert(json.contains("\"displayName\":\"Zezima\""))
+    assert(json.contains("\"SessionId\":\"sess-xyz\""))
+    assert(json.contains("\"Credentials\":"))
+
+    let decoded: Vec<Account> = accounts_from_json(json)?
+    assert(decoded.len() == 1)
+    assert(decoded[0] == acc)
+
+    let legacy_json: str = r#"[{"Id":"a1","Name":"User","SessionId":"s1","Characters":[{"accountId":"c1","displayName":"Char1"},{"accountId":"c2","displayName":"Char2"}],"Preferences":{"c1":{"Choice":"Old School RuneScape","Nickname":null,"Options":null,"Hidden":false,"Groups":[],"Playtime":[]},"c3":{"Choice":"   ","Hidden":false}},"Choices":{"c1":"RuneLite","c2":"  RuneLite  ","c4":"   "}}]"#
+    let migrated: Vec<Account> = accounts_from_json(legacy_json)?
+    assert(migrated.len() == 1)
+    let c1: Preference = migrated[0].preferences.lookup("c1") ?? Preference.empty()
+    assert(c1.choice == .Some("Old School RuneScape"))
+    let c2: Preference = migrated[0].preferences.lookup("c2") ?? Preference.empty()
+    assert(c2.choice == .Some("RuneLite"))
+    assert(migrated[0].preferences.lookup("c3") is .None)
+    assert(migrated[0].preferences.lookup("c4") is .None)
+
+    let unnamed: Vec<Account> = accounts_from_json(r#"[{"Id":"a","Name":"","SessionId":"","Characters":[{"accountId":"c1","displayName":""}]}]"#)?
+    assert(unnamed[0].characters[0].name == "")
+
+    let bad_root: bool = try {
+        let _ = accounts_from_json("{}")?
+        false
+    } catch {
+        BackupError { .. } => true
+    }
+    assert(bad_root)
+}
+
+test "known programs, settings round-trip, tolerant parsing, legacy upgrade, and client management" {
+    let known: Vec<Program> = sample_known()
+    assert(known.len() == 3)
+    assert(known[0].name == "RuneLite")
+    assert(known[0].path == "C:\\Users\\Test\\AppData\\Local\\RuneLite\\RuneLite.exe")
+    assert(known[1].name == "Old School RuneScape")
+    assert(known[2].name == "RuneScape 3")
+    assert(known[2].arguments == "--configURI https://www.runescape.com/k=5/l=0/jav_config.ws")
+
+    let s: Settings = Settings.defaults()
+    let added1: str = Settings.add_client(mut s, "  D:/Clients/MyClient.exe  ", known)
+    assert(added1 == "MyClient")
+    assert(s.custom.len() == 1)
+    assert(s.custom[0].path == "D:\\Clients\\MyClient.exe")
+
+    let dup_path: str = Settings.add_client(mut s, "d:\\clients\\myclient.exe", known)
+    assert(dup_path == "MyClient")
+    assert(s.custom.len() == 1)
+
+    let added2: str = Settings.add_client(mut s, "E:/Other/MyClient.exe", known)
+    assert(added2 == "MyClient 2")
+    let added3: str = Settings.add_client(mut s, "F:/Third/myclient.exe", known)
+    assert(added3 == "myclient 3")
+
+    let dup_known: str = Settings.add_client(mut s, "c:/users/test/appdata/local/runelite/runelite.exe", known)
+    assert(dup_known == "RuneLite")
+    assert(s.custom.len() == 3)
+
+    s.default_client = "MyClient"
+    s.theme = .Dark
+    s.sort = .Played
+    s.gap = 10
+    s.use_tray = true
+    s.options.insert("MyClient", "--profile=main")
+    s.options.insert("RuneScape 3", "--extra")
+
+    let rs3: Program = Settings.find_program(s, known, .Some("RuneScape 3"), .None)
+    assert(rs3.arguments == "--configURI https://www.runescape.com/k=5/l=0/jav_config.ws --extra")
+    let rs3_override: Program = Settings.find_program(s, known, .Some("RuneScape 3"), .Some("--custom"))
+    assert(rs3_override.arguments == "--configURI https://www.runescape.com/k=5/l=0/jav_config.ws --custom")
+
+    let json: str = Settings.to_json(s)
+    assert(json.contains("\"Theme\": \"Dark\""))
+    assert(json.contains("\"Sort\": \"Played\""))
+    let parsed: Settings = Settings.from_json(json, known)
+    assert(parsed == s)
+
+    Settings.remove_client(mut s, "MyClient")
+    assert(s.default_client == "RuneLite")
+    assert(s.options.lookup("MyClient") is .None)
+    assert(s.custom.len() == 2)
+
+    let weird: Settings = Settings.from_json(r#"{"Default":"MissingClient","Theme":"Neon","Sort":"Alpha","Gap":99,"UseTray":"yes","Options":{"Unknown":"--x","RuneLite":"  --ok  ","Old School RuneScape":"   "}}"#, known)
+    assert(weird.default_client == "RuneLite")
+    assert(weird.theme == .RuneLite)
+    assert(weird.sort == .Jagex)
+    assert(weird.gap == 5)
+    assert(!weird.use_tray)
+    assert(weird.options.lookup("Unknown") is .None)
+    assert(weird.options.lookup("RuneLite") == .Some("--ok"))
+    assert(weird.options.lookup("Old School RuneScape") is .None)
+
+    assert(Settings.from_json("not json {{{", known) == Settings.defaults())
+
+    let legacy: Settings = Settings.from_json(r#"{"ClientPath":"C:/Games/HDOS.exe","Arguments":" --fps=60 "}"#, known)
+    assert(legacy.default_client == "HDOS")
+    assert(legacy.custom.len() == 1)
+    assert(legacy.custom[0].path == "C:\\Games\\HDOS.exe")
+    assert(legacy.options.lookup("HDOS") == .Some("--fps=60"))
+
+    let legacy_rl: Settings = Settings.from_json(r#"{"Arguments":" --insecure "}"#, known)
+    assert(legacy_rl.default_client == "RuneLite")
+    assert(legacy_rl.options.lookup("RuneLite") == .Some("--insecure"))
+}
+
+test "backup write, read, BOM stripping, plain text validation, and backup_load" {
+    let known: Vec<Program> = sample_known()
+    assert(is_plain_text("Hello, World! 123 - OSRS"))
+    assert(!is_plain_text("bad\nline"))
+    assert(!is_plain_text("bad\x00null"))
+    assert(!is_plain_text("bidi\u{202E}override"))
+    assert(!is_plain_text("sep\u{2028}line"))
+    assert(!is_plain_text("zw\u{200B}space"))
+
+    let s: Settings = Settings.defaults()
+    s.theme = .Light
+    s.options.insert("RuneLite", "--scale=1.5")
+
+    let prefs: Map<str, Preference> = Map.new()
+    prefs.insert("char-1", Preference {
+        choice: .Some("RuneLite")
+        nickname: .Some("Ironman")
+        options: .Some("--iron")
+        hidden: true
+        played_unix: .Some(1760000000)
+        groups: ["Iron", "Main"]
+        note: .Some("BTW")
+        placement: .Some(Placement {
+            normal: Area { left: 0, top: 0, width: 800, height: 600 }
+            maximised: false
+        })
+        playtime: [PlayDay { year: 2026, month: 1, day: 1, seconds: 900 }]
+    })
+    prefs.insert("char-only-local", Preference {
+        choice: .None
+        nickname: .None
+        options: .None
+        hidden: false
+        played_unix: .Some(1760000000)
+        groups: []
+        note: .None
+        placement: .Some(Placement {
+            normal: Area { left: 0, top: 0, width: 800, height: 600 }
+            maximised: false
+        })
+        playtime: [PlayDay { year: 2026, month: 1, day: 1, seconds: 900 }]
+    })
+
+    let acc: Account = Account {
+        id: "acc-1"
+        name: "Owner"
+        session_id: "secret-session"
+        characters: []
+        preferences: prefs
+        credentials: .Some(Credentials {
+            access_token: "secret-at"
+            refresh_token: "secret-rt"
+            id_token: "secret-id"
+        })
+    }
+
+    let exported: str = backup_write(s, [acc])
+    assert(!exported.contains("secret-session"))
+    assert(!exported.contains("secret-at"))
+    assert(!exported.contains("\"Placement\""))
+    assert(!exported.contains("\"Playtime\""))
+    assert(!exported.contains("\"Played\""))
+    assert(!exported.contains("char-only-local"))
+
+    let bom_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    bom_bytes.push_byte(0xEF)
+    bom_bytes.push_byte(0xBB)
+    bom_bytes.push_byte(0xBF)
+    bom_bytes.push_str(exported)
+    let with_bom: str = bom_bytes.to_str()?
+
+    let loaded: BackupData = backup_read(read_lossy(std.bytes.of_str(with_bom)), known)?
+    assert(loaded.settings == s)
+    assert(loaded.characters.len() == 1)
+    let c1: Preference = loaded.characters.lookup("char-1") ?? Preference.empty()
+    assert(c1.nickname == .Some("Ironman"))
+    assert(c1.hidden)
+    assert(c1.played_unix is .None)
+    assert(c1.placement is .None)
+    assert(c1.playtime.len() == 0)
+
+    let bad_ver: bool = try {
+        let _ = backup_read(r#"{"JagexManager":2,"Settings":{},"Characters":{}}"#, known)?
+        false
+    } catch {
+        BackupError { .. } => true
+    }
+    assert(bad_ver)
+
+    let bad_ctrl: bool = try {
+        let _ = backup_read(r#"{"JagexManager":1,"Settings":{"Options":{"RuneLite":"bad\u0007bell"}},"Characters":{}}"#, known)?
+        false
+    } catch {
+        BackupError { .. } => true
+    }
+    assert(bad_ctrl)
+
+    let mixed: BackupData = backup_read(r#"{"JagexManager":1,"Settings":{},"Characters":{"good":{"Nickname":"Valid"},"bad_ctrl":{"Nickname":"nope\u0000"},"too_long":{"Nickname":"123456789012345678901234567890123"}}}"#, known)?
+    assert(mixed.characters.len() == 1)
+    assert(mixed.characters.lookup("good") is .Some(_))
+    assert(mixed.characters.lookup("bad_ctrl") is .None)
+    assert(mixed.characters.lookup("too_long") is .None)
+
+    provide { std.sys.MemFs } {
+        disk_replace("/backups/jm.json", std.bytes.of_str(with_bom))?
+        let from_disk: BackupData = backup_load("/backups/jm.json", known)?
+        assert(from_disk.settings == s)
+        assert(from_disk.characters.len() == 1)
+
+        let huge: Vec<u8> = Vec.filled(BACKUP_SIZE_LIMIT + 1, ' ')
+        std.sys.Fs.write("/backups/huge.json", huge)?
+        let too_big: bool = try {
+            let _ = backup_load("/backups/huge.json", known)?
+            false
+        } catch {
+            BackupError { .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert(too_big)
+    }
+}
+
+test "disk_replace and Settings save/load with MemFs" {
+    let known: Vec<Program> = sample_known()
+    provide { std.sys.MemFs } {
+        assert(Settings.load("/cfg/missing.json", known) == Settings.defaults())
+
+        disk_replace("/cfg/nested/data.bin", std.bytes.of_str("first"))?
+        assert(std.sys.Fs.read_text("/cfg/nested/data.bin")? == "first")
+        assert(!std.sys.Fs.exists("/cfg/nested/data.bin.tmp")?)
+
+        disk_replace("/cfg/nested/data.bin", std.bytes.of_str("second"))?
+        assert(std.sys.Fs.read_text("/cfg/nested/data.bin")? == "second")
+        assert(!std.sys.Fs.exists("/cfg/nested/data.bin.tmp")?)
+
+        let s: Settings = Settings.defaults()
+        s.theme = .Dark
+        s.gap = 20
+        s.use_hotkeys = true
+        Settings.save(s, "/cfg/app/settings.json")?
+        let loaded: Settings = Settings.load("/cfg/app/settings.json", known)
+        assert(loaded == s)
+    }
+}
+
+priv fn moment_secs(text: str) -> Option<i64> {
+    match parse_moment(text, false) {
+        .Some((secs, _)) => .Some(secs)
+        .None => .None
+    }
+}

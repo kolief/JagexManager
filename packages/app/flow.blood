@@ -1,0 +1,34 @@
+namespace jm.app
+
+pub struct Flow {
+    pub y: f32
+}
+
+pub fn Flow.take(mut f: Flow, h: f32) -> f32 {
+    let from = std.f32.round(f.y)
+    f.y += h
+    std.f32.round(f.y) - from
+}
+
+pub fn Flow.gap(mut f: Flow, key: str, h: f32, mut v: ui.View<Msg>) {
+    v.spacer(key, fixed(1.0), fixed(f.take(h)))
+}
+
+pub fn Flow.slip(f: Flow) -> f32 { f.y - std.f32.round(f.y) }
+
+pub fn Flow.spot(f: Flow, room: f32, h: f32) -> Spot {
+    let y = f.y + (room - h) / 2.0
+    let top = std.f32.round(y)
+    Spot { drop: top - std.f32.round(f.y), h: std.f32.round(y + h) - top, slip: y - top }
+}
+
+pub fn Flow.within(f: Flow, room: f32, h: f32) -> Flow {
+    Flow { y: f.y + (room - h) / 2.0 }
+}
+
+@derive(Copy)
+pub struct Spot {
+    pub drop: f32 = 0.0
+    pub h: f32 = 0.0
+    pub slip: f32 = 0.0
+}

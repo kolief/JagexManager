@@ -1,0 +1,433 @@
+namespace jm.app
+
+priv const SEARCH_LIMIT: u64 = 50
+priv const LINE: f32 = 16.0
+priv const TIP_WAIT: i64 = 1_000_000_000
+priv const SUB_WAIT: i64 = 400_000_000
+
+pub fn pane_id(tab: Tab) -> ui.Id {
+    ui.key("root").child("body").child("pane").child(match tab { .Accounts => "accounts", .Settings => "settings" })
+}
+
+pub fn search_id() -> ui.Id { ui.key("root").child("body").child("search").child("box").child("edit") }
+
+pub fn App.update(mut a: App, move msg: Msg, mut c: ui.Cmds<Msg>) needs { Host } {
+    if a.closed { return }
+    match msg {
+        .Hover { .. } | .Leave(_) | .ShowTip(_) | .Point { .. } | .Unfold(_) | .Slide { .. } | .SlideOn | .Watch | .Resized(_) => ()
+        _ => {
+            a.stale = true
+            a.forget_tip()
+        }
+    }
+    match move msg {
+        .Show(tab) => a.page.tab = tab
+        .OfferWindows(spot) => a.offer_windows(spot)
+        .SignIn => a.sign_in_start()
+        .Find => {
+            if a.roster.searchable() {
+                a.page.tab = .Accounts
+                a.search.select_all()
+                c.focus(search_id())
+            }
+        }
+        .ClearSearch => {
+            a.search.set("")
+            a.roster.set_search("")
+        }
+        .Typed { box, change } => a.type_text(box, change)
+        .PlayGroup(name) => a.play_group(name, false, mut c)
+        .OfferGroupOptions { name, spot } => a.offer_group(name, .Some(spot))
+        .OfferGroup(name) => a.offer_group(name, .None)
+        .Drag { id, kind, y } => a.drag(id, kind, y)
+        .Nudge { id, step } => a.nudge(id, step)
+        .Refresh(id) => a.refresh([id.clone()], .Report(id), mut c)
+        .PlayAll(id) => a.play_all(id, mut c)
+        .OpenLauncher(id) => a.open_launcher(id)
+        .Remove(id) => a.remove(id)
+        .ToggleShowHidden(id) => {
+            if a.account(id) is .Some(view) { a.roster.set_show_hidden(id, !view.show_hidden) }
+        }
+        .Play(id) => a.play(id, false, mut c)
+        .Stop(id) => a.stop_client(id)
+        .Focus(id) => { let _ = a.focus_client(id) }
+        .OfferClients { id, spot } => a.offer_clients(id, spot)
+        .OfferCharacter(id) => a.offer_character(id)
+        .Offer { choice, spot } => a.offer_choice(choice, spot)
+        .Step { choice, step } => a.step(choice, step)
+        .AddClient => a.add_client()
+        .RemoveClient => a.remove_client()
+        .SaveOptions => a.save_options()
+        .Toggle(setting) => a.toggle(setting)
+        .SignOutLauncher => a.sign_out_launcher()
+        .OpenFolder => {
+            try { std.sys.Fs.make_dir_all(a.paths.data)? } catch { std.sys.IoError { path, kind } => a.say(jm.win32.io_text(std.sys.IoError { path, kind })) }
+            let _ = jm.win32.open_folder(a.paths.data)
+        }
+        .Export => a.export()
+        .Import => a.import()
+        .TakeSuggestion => {
+            let act = std.mem.replace(mut a.suggested, .None)
+            a.page.status_action = .None
+            if move act is .Some(next) { c.send(move next) }
+        }
+        .OpenUpdate => {
+            if a.release is .Some(r) { let _ = jm.win32.open_url(r.page) }
+        }
+        .DismissUpdate => a.page.update = .None
+        .Slide { kind, y, from, top, size, room } => a.slide_to(kind, y, from, top, size, room, mut c)
+        .SlideOn => {
+            if a.slide_by is .Some(step) {
+                a.scroll_by(step, mut c)
+                c.after(std.time.Duration { ns: 33_000_000 }, .SlideOn)
+            }
+        }
+        .Hover { id, text } => {
+            a.forget_tip()
+            a.hinted = id
+            a.hint = text
+            a.show_theme()
+            c.after(std.time.Duration { ns: TIP_WAIT }, .ShowTip(id))
+        }
+        .Leave(id) => {
+            if a.hinted == id { a.forget_tip() }
+        }
+        .ShowTip(id) => {
+            if a.hinted == id && a.popup is .None { a.hint_due = true }
+        }
+
+        .Choose { id, client } => a.choose(id, client, mut c)
+        .Rename(id) => a.ask_name(id)
+        .AskNote(id) => a.ask_note(id)
+        .AskOptions(id) => a.ask_options(id)
+        .UseProfile { id, profile } => a.use_profile(id, profile)
+        .UseSettings(id) => a.use_settings(id)
+        .ToggleGroup { id, group, join } => a.toggle_group(id, group, join)
+        .NewGroup(id) => a.ask_group(id)
+        .ToggleHidden(id) => a.toggle_hidden(id)
+        .CopySession(id) => a.copy_session(id)
+        .CreateShortcut { name, command } => a.create_shortcut(name, command)
+        .StopGroup(name) => {
+            if a.group(name) is .Some(group) { a.stop_all(group.running, .Some(group.name)) }
+        }
+        .RenameGroup(name) => a.rename_group(name)
+        .DeleteGroup(name) => a.delete_group(name)
+        .ReviveGroup(name) => a.revive_group(name)
+        .Arrange => a.tile(mut c)
+        .StopAll => a.stop_all(a.roster.running_rows(), .None)
+        .PlayAgain(id) => a.play(id, true, mut c)
+        .TrayPlay(id) => {
+            if !a.roster.running.contains(id) {
+                a.play(id, true, mut c)
+            } else if !a.focus_client(id) {
+                a.restore()
+            }
+        }
+        .TrayGroup(name) => a.play_group(name, true, mut c)
+        .Pick { choice, ix } => a.pick(choice, ix)
+
+        .Point { level, ix } => a.point(level, ix, mut c)
+        .Take { level, ix } => a.take(level, ix, mut c)
+        .Press(key) => a.press_key(key, mut c)
+        .Letter(text) => {
+            let letter = lower(text)
+            if a.panel() is .Some(p) && p.lettered(letter) is .Some(ix) { a.take(a.level(), ix, mut c) }
+        }
+        .Unfold(ix) => a.unfold(ix, false)
+        .CloseMenu => a.close_menu(mut c)
+        .AskReady => c.focus(answer_id())
+        .Seek(id) => c.focus(id)
+        .SaveAnswer => {
+            Shim.release(a.hwnd)
+            a.answer()
+        }
+        .DropAnswer => {
+            Shim.release(a.hwnd)
+            a.prompt = .None
+        }
+
+        .Start => {
+            if !a.open(mut c) {
+                a.leave()
+                c.quit()
+            }
+        }
+        .Hear => a.hear(mut c)
+        .Watch => a.sweep()
+        .Record => a.record()
+        .Freshen => {
+            a.refresh_all(.Freshened, mut c)
+        }
+        .Tile { settled, moved } => a.lay_tiles(settled, moved, mut c)
+        .Resume(id) => a.resume(id, mut c)
+        .Resized(info) => {
+            if !info.focused {
+                if a.popup is .Some(p) && !p.tray { a.close_menu(mut c) }
+                a.forget_tip()
+            } else if a.woken && !a.is_fresh() {
+                a.refresh_all(.Woken, mut c)
+            }
+        }
+        .TrayResized(info) => {
+            if !info.focused && a.popup is .Some(p) && p.tray && p.shown { a.close_menu(mut c) }
+        }
+        .Restore => a.restore()
+        .Exit => {
+            a.save_options()
+            a.leave()
+            c.quit()
+        }
+    }
+    if a.stale {
+        a.show()
+        a.show_jumps()
+    }
+}
+
+priv fn App.leave(mut a: App) needs { Host } {
+    a.record()
+    a.closed = true
+    a.finding = .None
+    a.close_login()
+    for (_, client) in move std.mem.take(mut a.clients) { client.close() }
+    a.clients = []
+    let taken = std.mem.replace(mut a.inbox, .None)
+    if move taken is .Some(inbox) {
+        inbox.hide_tray()
+        inbox.free_keys()
+        inbox.close()
+    }
+}
+
+priv fn App.hear(mut a: App, mut c: ui.Cmds<Msg>) needs { Host } {
+    let replies = std.mem.replace(mut a.replies, [])
+    for reply in move replies {
+        match move reply {
+            .Refreshed { wait, account, session, result } => a.refreshed_account(wait, account, session, move result, mut c)
+            .Levels { search, name, found, levels } => a.found_levels(search, name, found, levels)
+            .Release(found) => {
+                if found is .Some(r) {
+                    a.page.update = .Some("JagexManager ${r.version()} is available.")
+                    a.release = .Some(r)
+                }
+                a.find_levels(true)
+            }
+            .Advanced { login, result } => a.advanced(login, move result)
+            .LauncherClosed(error) => a.launcher_closed(error)
+        }
+    }
+    let notices = std.mem.replace(mut a.notices, [])
+    for notice in notices {
+        match notice {
+            .Open { .. } => a.restore()
+            .Menu { x, y } => a.offer_tray(x, y)
+            .Balloon => {
+                let act = std.mem.replace(mut a.balloon, .None)
+                if move act is .Some(next) { c.send(move next) } else { a.restore() }
+            }
+            .Key { number } => a.focus_numbered(number)
+            .Look => {
+                a.dark = jm.win32.system_is_dark()
+                a.contrast = jm.win32.high_contrast()
+                a.accent = read_accent()
+                a.show_theme()
+            }
+        }
+    }
+    let heard = std.mem.replace(mut a.heard, [])
+    for command in heard { a.act(command, mut c) }
+    a.poll_login()
+}
+
+priv fn App.type_text(mut a: App, box: Box, change: ui.FieldChange) {
+    match box {
+        .Search => {
+            let before = a.search.clone()
+            let _ = a.search.apply_change(change)
+            limit(mut a.search, before, SEARCH_LIMIT)
+            a.roster.set_search(a.search.value)
+        }
+        .Options => { let _ = a.options.apply_change(change) }
+        .Answer => {
+            let held = std.mem.replace(mut a.prompt, .None)
+            if move held is .Some(p) {
+                p.type_text(change)
+                a.prompt = .Some(move p)
+            }
+        }
+    }
+}
+
+pub fn limit(mut text: ui.TextField, before: ui.TextField, most: u64) {
+    if jm.core.text_len(text.value) <= most { return }
+    if jm.core.text_len(before.value) >= most {
+        text = before.clone()
+    } else {
+        text.set(clip(text.value, most))
+    }
+}
+
+pub fn clip(text: str, limit: u64) -> str {
+    let out: str = ""
+    for ch in text.chars() {
+        let next = out.clone()
+        next.push_char(ch)
+        if jm.core.text_len(next) > limit { return out }
+        out = next
+    }
+    out
+}
+
+pub fn App.forget_tip(mut a: App) {
+    if a.hinted == ui.Id.none() && a.tip is .None { return }
+    a.hinted = ui.Id.none()
+    a.hint = ""
+    a.hint_due = false
+    a.tip = .None
+    a.show_theme()
+}
+
+priv fn App.scroll_by(mut a: App, step: f32, mut c: ui.Cmds<Msg>) {
+    let m = a.page.scroll
+    a.scroll_at(std.num.clamp(m.at + step, 0.0, m.most), mut c)
+}
+
+priv fn App.scroll_at(mut a: App, to: f32, mut c: ui.Cmds<Msg>) {
+    a.page.scroll.at = to
+    c.animate(pane_id(a.page.tab), .Scroll, to, motion.INSTANT)
+}
+
+priv fn App.slide_to(mut a: App, kind: ui.DragKind, y: f32, from: f32, top: f32, size: f32, room: f32, mut c: ui.Cmds<Msg>) {
+    let m = a.page.scroll
+    match kind {
+        .Start => {
+            a.page.scroll.held = true
+            a.slide_from = .None
+            if y >= top && y < top + size {
+                a.slide_from = .Some(m.at)
+                return
+            }
+            let step = if y < 14.0 { -LINE } else if y >= room + size + 14.0 { LINE } else if y < top { -m.view } else { m.view }
+            a.slide_by = .Some(step)
+            a.scroll_by(step, mut c)
+            c.after(std.time.Duration { ns: 500_000_000 }, .SlideOn)
+        }
+        .Move => {
+            if a.slide_from is .Some(at) && room > 0.0 {
+                a.scroll_at(std.num.clamp(at + (y - from) / room * m.most, 0.0, m.most), mut c)
+            }
+        }
+        .End | .Cancel => {
+            a.page.scroll.held = false
+            a.slide_from = .None
+            a.slide_by = .None
+        }
+    }
+}
+
+priv fn App.level(a: App) -> u64 {
+    if a.popup is .Some(p) && p.sub is .Some(s) && s.at is .Some(_) { return 1 }
+    0
+}
+
+priv fn App.panel(a: App) -> Option<Panel> {
+    let .Some(p) = a.popup else { return .None }
+    if a.level() == 1 { p.sub.clone() } else { .Some(p.panel.clone()) }
+}
+
+priv fn App.point(mut a: App, level: u64, ix: u64, mut c: ui.Cmds<Msg>) {
+    let held = std.mem.replace(mut a.popup, .None)
+    if move held is .Some(p) {
+        p.point(level, ix)
+        a.popup = .Some(move p)
+        if level == 0 { c.after(std.time.Duration { ns: SUB_WAIT }, .Unfold(ix)) }
+    }
+}
+
+priv fn App.unfold(mut a: App, ix: u64, first: bool) {
+    let held = std.mem.replace(mut a.popup, .None)
+    if move held is .Some(p) {
+        p.open_sub(ix, first)
+        a.popup = .Some(move p)
+    }
+}
+
+priv fn App.take(mut a: App, level: u64, ix: u64, mut c: ui.Cmds<Msg>) needs { Host } {
+    let chosen: Option<Item> = match a.popup {
+        .Some(p) => if level == 0 {
+            .Some(p.panel.items[ix].clone())
+        } else {
+            match p.sub {
+                .Some(s) => .Some(s.items[ix].clone())
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+    let .Some(one) = move chosen else { return }
+    if !one.open() { return }
+    if !one.sub.is_empty() {
+        a.point_quietly(ix)
+        a.unfold(ix, true)
+        return
+    }
+    a.close_menu(mut c)
+    if move one.act is .Some(act) { c.send(move act) }
+}
+
+pub fn App.close_menu(mut a: App, mut c: ui.Cmds<Msg>) {
+    let taken = std.mem.replace(mut a.popup, .None)
+    if move taken is .Some(p) && !p.tray && p.back != ui.Id.none() { c.focus(p.back) }
+    a.offer = .None
+    a.page.covered = false
+}
+
+priv fn App.point_quietly(mut a: App, ix: u64) {
+    let held = std.mem.replace(mut a.popup, .None)
+    if move held is .Some(p) {
+        p.panel.at = .Some(ix)
+        a.popup = .Some(move p)
+    }
+}
+
+priv fn App.fold(mut a: App) -> bool {
+    let held = std.mem.replace(mut a.popup, .None)
+    let folded = false
+    if move held is .Some(p) {
+        folded = p.sub is .Some(_)
+        p.sub = .None
+        a.popup = .Some(move p)
+    }
+    folded
+}
+
+priv fn App.press_key(mut a: App, key: ui.KeyIn, mut c: ui.Cmds<Msg>) needs { Host } {
+    let level = a.level()
+    match key {
+        .Escape => {
+            if a.fold() { return }
+            a.close_menu(mut c)
+        }
+        .Tab => a.close_menu(mut c)
+        .Up | .Down => {
+            let step: i64 = if key == .Down { 1 } else { -1 }
+            let held = std.mem.replace(mut a.popup, .None)
+            if move held is .Some(p) {
+                p.step(level, step)
+                a.popup = .Some(move p)
+            }
+        }
+        .Right => {
+            if a.popup is .Some(p) && level == 0 && p.panel.at is .Some(ix) { a.unfold(ix, true) }
+        }
+        .Left => {
+            let _ = a.fold()
+        }
+        .Enter | .Space => {
+            if a.panel() is .Some(p) && p.at is .Some(ix) { a.take(level, ix, mut c) }
+        }
+        _ => ()
+    }
+}
+
+pub fn options_id() -> ui.Id { pane_id(.Settings).child("list").child("client").child("options").child("edit") }

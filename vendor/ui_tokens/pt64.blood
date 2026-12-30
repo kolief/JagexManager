@@ -1,0 +1,47 @@
+namespace ui.tokens
+
+pub const PT64_SCALE: i64 = 64
+
+priv const PT64_F64_MIN_BOUND: f64 = -9.223372036854774e18
+priv const PT64_F64_MAX_BOUND: f64 = 9.223372036854774e18
+priv const PT64_I64_MIN_SAT: i64 = -9223372036854774784
+priv const PT64_I64_MAX_SAT: i64 = 9223372036854774784
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Pt64 {
+    pub raw: i64
+}
+
+@inline
+pub fn Pt64.zero() -> Pt64 {
+    Pt64 { raw: 0 }
+}
+
+@inline
+pub fn Pt64.from_raw(raw: i64) -> Pt64 {
+    Pt64 { raw }
+}
+
+@inline
+pub fn Pt64.from_pt(pt: i32) -> Pt64 {
+    Pt64 { raw: pt.to_i64() * PT64_SCALE }
+}
+
+pub fn Pt64.from_f32(pt: f32) -> Pt64 {
+    if !(pt == pt) { return Pt64 { raw: 0 } }
+    let scaled: f64 = pt.to_f64() * 64.0
+    let rounded: f64 = if scaled < 0.0 { scaled - 0.5 } else { scaled + 0.5 }
+    if rounded <= PT64_F64_MIN_BOUND { Pt64 { raw: PT64_I64_MIN_SAT } }
+    else if rounded >= PT64_F64_MAX_BOUND { Pt64 { raw: PT64_I64_MAX_SAT } }
+    else { Pt64 { raw: rounded.to_i64() } }
+}
+
+@inline
+pub fn Pt64.to_f32(p: Pt64) -> f32 {
+    p.raw.to_f32() / 64.0
+}
+
+@inline
+pub fn Pt64.to_f64(p: Pt64) -> f64 {
+    p.raw.to_f64() / 64.0
+}

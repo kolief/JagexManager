@@ -1,0 +1,358 @@
+namespace jm.core
+
+priv const TOKEN_URL: str = "https://account.jagex.com/oauth2/token"
+priv const SESSION_URL: str = "https://auth.jagex.com/game-session/v1"
+priv const USER_URL: str = "https://api.jagex.com/v1/users"
+priv const MAX_UNIX_SECS: f64 = 253402300799.0
+
+@derive(Eq)
+pub struct Tokens {
+    pub access_token: str
+    pub id_token: str
+    pub refresh_token: Option<str>
+}
+
+priv fn jagex_bad_json() -> JagexError {
+    JagexError { message: "Jagex sent a response this version does not understand.", status: 200 }
+}
+
+priv fn body_root(body: str) fails { JagexError } {
+    if !json_whole(body) {
+        fail jagex_bad_json()
+    }
+    if json_null(std.json.Cursor.new(body)) {
+        fail JagexError { message: "Jagex sent an empty response.", status: 200 }
+    }
+}
+
+priv fn body_text(root: std.json.Cursor, name: str) -> Option<str> fails { JagexError } {
+    let .Some(value) = field_fold(root, name) else { return .None }
+    opt_text(value) catch { Unfit {} => fail jagex_bad_json() }
+}
+
+pub fn parse_tokens_json(body: str) -> Tokens fails { AuthError, JagexError } {
+    body_root(body)?
+    let root = std.json.Cursor.new(body)
+    if !json_object(root) {
+        fail jagex_bad_json()
+    }
+    let access = body_text(root, "access_token")?
+    let id_token = body_text(root, "id_token")?
+    let refresh = body_text(root, "refresh_token")?
+    let .Some(at) = access else { fail auth_incomplete() }
+    let .Some(it) = id_token else { fail auth_incomplete() }
+    if at.is_empty() || it.is_empty() {
+        fail auth_incomplete()
+    }
+    Tokens { access_token: at, id_token: it, refresh_token: refresh }
+}
+
+pub fn parse_session_json(body: str) -> str fails { AuthError, JagexError } {
+    body_root(body)?
+    let root = std.json.Cursor.new(body)
+    if !json_object(root) {
+        fail jagex_bad_json()
+    }
+    let session = body_text(root, "sessionId")? ?? ""
+    if session.is_empty() {
+        fail auth_incomplete()
+    }
+    session
+}
+
+priv fn read_ends(entry: std.json.Cursor) -> Option<(i64, i64)> {
+    let .Some(value) = json_field(entry, "expirationDate") else { return .None }
+    if json_text(value) is .Some(text) {
+        return parse_moment(text, true)
+    }
+    let kind = value.kind() catch { std.json.Bad { .. } => return .None }
+    if kind != .Number {
+        return .None
+    }
+    let secs = value.as_f64() catch { std.json.Bad { .. } => return .None }
+    if !std.f64.is_finite(secs) {
+        return .None
+    }
+    let clamped = std.f64.clamp(secs, 0.0, MAX_UNIX_SECS)
+    let whole = clamped.to_i64()
+    .Some((whole, ((clamped - whole.to_f64()) * 10000000.0).to_i64()))
+}
+
+priv fn read_member(entry: std.json.Cursor) -> Option<Membership> fails { std.json.Bad } {
+    let .Some(found) = field_fold(entry, "membership") else { return .None }
+    if !json_array(found) {
+        return .None
+    }
+    let list: std.json.Cursor = found
+    let latest = Membership { ends_unix: .None, renews: false }
+    while list.next_elem()? is .Some(item) {
+        if field_text(item, "gameGroup") != .Some("RUNESCAPE") {
+            continue
+        }
+        let .Some((ends, ticks)) = read_ends(item) else { return .None }
+        let newer = match latest.ends_unix {
+            .Some(last) => ends > last || (ends == last && ticks > latest.ends_ticks)
+            .None => true
+        }
+        if newer {
+            latest = Membership {
+                ends_unix: .Some(ends)
+                renews: field_flag(item, "activeSubscription", false)
+                ends_ticks: ticks
+            }
+        }
+    }
+    .Some(latest)
+}
+
+pub fn parse_characters_json(body: str) -> Vec<Character> fails { JagexError } {
+    body_root(body)?
+    let list = std.json.Cursor.new(body)
+    if !json_array(list) {
+        fail jagex_bad_json()
+    }
+    let result: Vec<Character> = []
+    try {
+        while list.next_elem()? is .Some(entry) {
+            if json_null(entry) {
+                continue
+            }
+            if !json_object(entry) {
+                fail jagex_bad_json()
+            }
+            let id = body_text(entry, "accountId")? ?? ""
+            let name = body_text(entry, "displayName")? ?? ""
+            let membership = read_member(entry)?
+            if !id.is_empty() && !holds_character(result, id) {
+                result.push(Character { id: id, name: name, membership: membership })
+            }
+        }
+        result
+    } catch {
+        std.json.Bad { .. } => fail jagex_bad_json()
+        JagexError { message, status } => fail JagexError { message: message, status: status }
+    }
+}
+
+pub fn parse_display_name_json(body: str) -> Option<str> {
+    try {
+        body_root(body)?
+        let root = std.json.Cursor.new(body)
+        if !json_object(root) {
+            return .None
+        }
+        let name = body_text(root, "displayName")? ?? ""
+        let suffix = body_text(root, "suffix")? ?? ""
+        if is_blank(name) {
+            .None
+        } else if is_blank(suffix) {
+            .Some(name)
+        } else {
+            .Some("$name#$suffix")
+        }
+    } catch {
+        JagexError { .. } => .None
+    }
+}
+
+priv fn jagex_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 15_000
+        headers_ms: 15_000
+        total_ms: 15_000
+        idle_ms: 15_000
+    }
+}
+
+priv fn jagex_send(move req: http.ClientRequest, path_label: str) -> str needs { http.Client } fails { JagexError } {
+    let req2 = match try req.with_header("Accept", "application/json") {
+        .Ok(r) => r
+        .Err(_) => fail JagexError { message: "Invalid request header.", status: 0 }
+    }
+    let req3 = req2.with_timeout(jagex_timeout())
+    let resp = match try http.Client.execute(req3) {
+        .Ok(r) => r
+        .Err(e) => fail JagexError {
+            message: if e is .Request { kind, .. } && kind is .Timeout { .. } {
+                "Jagex took too long to answer. Please try again."
+            } else {
+                http.ClientError.describe(e)
+            }
+            status: http.ClientError.status(e) ?? 0
+        }
+    }
+    if !resp.is_ok() {
+        fail JagexError {
+            message: "Jagex answered ${resp.status} for ${path_label}."
+            status: resp.status
+        }
+    }
+    read_lossy(resp.body)
+}
+
+@derive(std.Json)
+priv struct SessionRequest {
+    idToken: str
+}
+
+pub fn jagex_exchange(code: str, verifier: str) -> Tokens needs { http.Client } fails { AuthError, JagexError } {
+    let form: str = ""
+    form.push("grant_type=authorization_code")
+    form.push("&client_id=")
+    form.push(percent_encode(LAUNCHER_CLIENT_ID))
+    form.push("&code=")
+    form.push(percent_encode(code))
+    form.push("&code_verifier=")
+    form.push(percent_encode(verifier))
+    form.push("&redirect_uri=")
+    form.push(percent_encode(LAUNCHER_REDIRECT))
+
+    let req = match try http.ClientRequest.post(TOKEN_URL)
+        .with_text_body(form)
+        .with_header("Content-Type", "application/x-www-form-urlencoded") {
+        .Ok(r) => r
+        .Err(_) => fail JagexError { message: "Invalid request header.", status: 0 }
+    }
+    let body = jagex_send(move req, "/oauth2/token")?
+    parse_tokens_json(body)?
+}
+
+pub fn jagex_open_session(id_token: str) -> str needs { http.Client } fails { AuthError, JagexError } {
+    let payload = std.json.encode(SessionRequest { idToken: id_token.clone() })
+    let req = http.ClientRequest.post("${SESSION_URL}/sessions")
+        .with_json_body(payload)
+    let body = jagex_send(move req, "/game-session/v1/sessions")?
+    parse_session_json(body)?
+}
+
+pub fn jagex_list_characters(session_id: str) -> Vec<Character> needs { http.Client } fails { JagexError } {
+    let req = match try http.ClientRequest.get("${SESSION_URL}/accounts?fetchMembership=true")
+        .with_bearer(session_id) {
+        .Ok(r) => r
+        .Err(_) => fail JagexError { message: "Invalid session header.", status: 0 }
+    }
+    let body = jagex_send(move req, "/game-session/v1/accounts")?
+    parse_characters_json(body)?
+}
+
+pub fn jagex_find_name(subject: str, access_token: str) -> Option<str> needs { http.Client } {
+    let encoded_sub = percent_encode(subject)
+    let url = "${USER_URL}/${encoded_sub}/displayName"
+    let req_res = try http.ClientRequest.get(url).with_bearer(access_token)
+    let .Ok(req) = req_res else { return .None }
+    let body = jagex_send(move req, "/v1/users/${encoded_sub}/displayName") catch { JagexError { .. } => return .None }
+    parse_display_name_json(body)
+}
+
+pub struct LoginFlow {
+    pkce: Pkce
+    login_state: str
+    consent_state: str
+    nonce: str
+    tokens: Option<Tokens>
+    subject: Option<str>
+    pub account: Option<Account>
+}
+
+pub fn LoginFlow.create() -> LoginFlow needs { std.sys.Random } fails { std.sys.IoError } {
+    let pkce = Pkce.create()?
+    let login_state = secret_create(16)?
+    let consent_state = secret_create(16)?
+    let nonce = secret_create(16)?
+    LoginFlow {
+        pkce: pkce
+        login_state: login_state
+        consent_state: consent_state
+        nonce: nonce
+        tokens: .None
+        subject: .None
+        account: .None
+    }
+}
+
+pub fn LoginFlow.start_url(flow: LoginFlow) -> str {
+    auth_login_url(flow.login_state, flow.pkce.challenge)
+}
+
+pub fn LoginFlow.intercepts(flow: LoginFlow, url: str) -> bool {
+    if flow.account.is_some() {
+        return false
+    }
+    if flow.tokens.is_none() {
+        auth_is_code_redirect(url)
+    } else {
+        auth_is_token_redirect(url)
+    }
+}
+
+pub enum LoginStep {
+    Consent { tokens: Tokens, subject: str, url: str }
+    Signed { account: Account }
+}
+
+priv fn kept_tokens(tokens: Tokens) -> Option<Credentials> {
+    let .Some(refresh) = tokens.refresh_token else { return .None }
+    let creds = Credentials {
+        access_token: tokens.access_token.clone()
+        refresh_token: refresh.clone()
+        id_token: tokens.id_token.clone()
+    }
+    if creds.complete() { .Some(creds) } else { .None }
+}
+
+priv fn first_name(characters: Vec<Character>) -> str {
+    for c in characters {
+        if !c.name.is_empty() {
+            return c.name.clone()
+        }
+    }
+    "Jagex account"
+}
+
+pub fn LoginFlow.advance(flow: LoginFlow, url: str) -> LoginStep needs { http.Client } fails { AuthError, JagexError } {
+    let known: Option<(Tokens, str)> = match (flow.tokens, flow.subject) {
+        (.Some(tokens), .Some(subject)) => .Some((tokens.clone(), subject.clone()))
+        _ => .None
+    }
+    let .Some((tokens, subject)) = known else {
+        let code = auth_read_code(url, flow.login_state)?
+        let issued = jagex_exchange(code, flow.pkce.verifier)?
+        let .Some(sub) = jwt_claim(issued.id_token, "sub")? else { fail auth_incomplete() }
+        let consent = auth_consent_url(issued.id_token, flow.nonce, flow.consent_state)
+        return .Consent { tokens: issued, subject: sub, url: consent }
+    }
+
+    let id_token = auth_read_id_token(url, flow.consent_state, flow.nonce)?
+    let session_id = jagex_open_session(id_token)?
+    let characters = jagex_list_characters(session_id)?
+    let name = jagex_find_name(subject, tokens.access_token) ?? first_name(characters)
+    .Signed {
+        account: Account {
+            id: subject
+            name: name
+            session_id: session_id
+            characters: characters
+            preferences: Map.new()
+            credentials: kept_tokens(tokens)
+        }
+    }
+}
+
+pub fn LoginFlow.apply(mut flow: LoginFlow, move step: LoginStep) -> Option<str> {
+    match move step {
+        .Consent { tokens, subject, url } => {
+            flow.tokens = .Some(tokens)
+            flow.subject = .Some(subject)
+            .Some(url)
+        }
+        .Signed { account } => {
+            flow.account = .Some(account)
+            .None
+        }
+    }
+}
+
+pub fn LoginFlow.continue_flow(mut flow: LoginFlow, url: str) -> Option<str> needs { http.Client } fails { AuthError, JagexError } {
+    let step = flow.advance(url)?
+    flow.apply(move step)
+}

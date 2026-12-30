@@ -1,0 +1,274 @@
+namespace jm.core
+
+@derive(Eq)
+pub struct Local {
+    pub now_unix: i64
+    pub zone: Zone
+    pub first_day: u8 = 0
+    pub months: Vec<str> = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ]
+    pub separator: str = ","
+}
+
+@derive(Eq)
+pub struct CharacterView {
+    pub account_id: str
+    pub id: str
+    pub name: str
+    pub nickname: Option<str>
+    pub real_name: str
+    pub choice: Option<str>
+    pub options: Option<str>
+    pub hidden: bool
+    pub groups: Vec<str>
+    pub played_unix: Option<i64>
+    pub note: Option<str>
+    pub week: i64
+    pub levels: Option<Levels>
+    pub stats: Option<str>
+    pub listed: bool
+    pub visible: bool
+    pub detail: Option<str>
+    pub member: bool
+    pub membership: Option<str>
+    pub days_left: Option<str>
+    pub membership_left: Option<str>
+    pub lapsing: bool
+    pub membership_note: Option<str>
+    pub running: bool
+    pub ready: bool
+    pub since: Option<i64>
+}
+
+@derive(Eq)
+pub struct AccountView {
+    pub id: str
+    pub name: str
+    pub characters: Vec<CharacterView>
+    pub tally: str
+    pub summary: str
+    pub playable: Vec<(str, str)>
+    pub hidden_count: u64
+    pub hidden_offered: bool
+    pub matched: bool
+    pub hidden_link: str
+    pub show_hidden: bool
+    pub expired: bool
+}
+
+pub fn Membership.active(m: Membership, now_unix: i64) -> bool {
+    let .Some(ends) = m.ends_unix else { return false }
+    ends > now_unix || (ends == now_unix && m.ends_ticks > 0)
+}
+
+pub fn Membership.lapsing(m: Membership, now_unix: i64) -> bool {
+    let .Some(ends) = m.ends_unix else { return false }
+    let window: i64 = LAPSE_WARNING_DAYS * SECONDS_PER_DAY
+    let left: i64 = ends - now_unix + (if m.ends_ticks > 0 { 1 } else { 0 })
+    m.active(now_unix) && !m.renews && left <= window
+}
+
+pub fn Membership.days_left(m: Membership, now_unix: i64) -> Option<str> {
+    if !m.active(now_unix) {
+        return .None
+    }
+    let .Some(ends) = m.ends_unix else { return .None }
+    let left: i64 = ends - now_unix + (if m.ends_ticks > 0 { 1 } else { 0 })
+    let days: i64 = (left + SECONDS_PER_DAY - 1) / SECONDS_PER_DAY
+    .Some(if days == 1 { "1 day" } else { "$days days" })
+}
+
+pub fn Membership.badge(m: Membership, now_unix: i64) -> str {
+    if m.active(now_unix) { "P2P" } else { "F2P" }
+}
+
+pub fn Membership.note(m: Membership, local: Local) -> Option<str> {
+    let .Some(ends) = m.ends_unix else { return .None }
+    let day: str = local.day_text(ends)
+    if !m.active(local.now_unix) {
+        .Some("Ended on $day")
+    } else if m.renews {
+        .Some("Renews on $day")
+    } else {
+        .Some("Ends on $day")
+    }
+}
+
+pub fn Local.day_text(local: Local, unix_secs: i64) -> str {
+    let date: PdCivilDate = pd_civil_from_days(local.zone.day(unix_secs))
+    "${date.day} ${local.months[date.month.to_u64() - 1]} ${pad_year(date.year)}"
+}
+
+priv fn pad_year(year: i32) -> str {
+    format_iso_date(year, 1, 1)[0..4].clone()
+}
+
+pub fn Local.played_text(local: Local, played_unix: i64) -> str {
+    let days: i64 = local.zone.day(local.now_unix) - local.zone.day(played_unix)
+    if days <= 0 {
+        "Played today"
+    } else if days == 1 {
+        "Played yesterday"
+    } else if days < 7 {
+        "Played $days days ago"
+    } else {
+        "Played on ${local.day_text(played_unix)}"
+    }
+}
+
+pub fn Local.week(local: Local, days: Vec<PlayDay>) -> i64 {
+    let today: PdCivilDate = pd_civil_from_days(local.zone.day(local.now_unix))
+    playday_week_seconds(days, today.year, today.month, today.day, local.first_day)
+}
+
+priv fn join_parts(parts: Vec<Option<str>>) -> Option<str> {
+    let shown: Vec<str> = []
+    for part in parts {
+        if part is .Some(text) {
+            shown.push(text.clone())
+        }
+    }
+    if shown.is_empty() { .None } else { .Some(std.text.join(shown, " · ")) }
+}
+
+pub fn Roster.character_view(r: Roster, account_id: str, char_id: str, local: Local) -> Option<CharacterView> {
+    let .Some(idx) = find_account_idx(r, account_id) else { return .None }
+    let .Some(at) = account_has_char(r.accounts[idx].account, char_id) else { return .None }
+    let c: Character = r.accounts[idx].account.characters[at].clone()
+    let pref: Preference = Roster.get_preference(r, account_id, char_id)
+    let real_name: str = char_real_name(c)
+    let week: i64 = local.week(pref.playtime)
+    let levels: Option<Levels> = r.levels.lookup(char_id)
+    let level_text: Option<str> = match levels {
+        .Some(found) => .Some(found.text(local.separator))
+        .None => .None
+    }
+    let week_text: Option<str> = match playday_format(week) {
+        .Some(text) => .Some("$text this week")
+        .None => .None
+    }
+    let played: Option<str> = match pref.played_unix {
+        .Some(when) => .Some(local.played_text(when))
+        .None => .None
+    }
+    let shown_real: Option<str> = if pref.nickname.is_some() { .Some(real_name.clone()) } else { .None }
+    let days_left: Option<str> = .None
+    let badge: Option<str> = .None
+    let member: bool = false
+    let lapsing: bool = false
+    let membership_note: Option<str> = .None
+    if c.membership is .Some(m) {
+        member = m.active(local.now_unix)
+        badge = .Some(m.badge(local.now_unix))
+        days_left = m.days_left(local.now_unix)
+        lapsing = m.lapsing(local.now_unix)
+        membership_note = m.note(local)
+    }
+    let membership_left: Option<str> = match days_left {
+        .Some(left) => .Some("$left left")
+        .None => .None
+    }
+    .Some(CharacterView {
+        account_id: account_id.clone()
+        id: char_id.clone()
+        name: char_display_name(c, pref)
+        nickname: pref.nickname.clone()
+        real_name: real_name
+        choice: pref.choice.clone()
+        options: pref.options.clone()
+        hidden: pref.hidden
+        groups: pref.groups.clone()
+        played_unix: pref.played_unix
+        note: pref.note.clone()
+        week: week
+        levels: levels
+        stats: join_parts([level_text, week_text])
+        listed: is_listed(r, idx, char_id)
+        visible: Roster.visible(r, account_id, char_id)
+        detail: join_parts([shown_real, pref.choice.clone(), pref.options.clone(), played])
+        member: member
+        membership: badge
+        days_left: days_left
+        membership_left: membership_left
+        lapsing: lapsing
+        membership_note: membership_note
+        running: r.running.contains(char_id)
+        ready: !r.busy.contains(char_id)
+        since: r.running.lookup(char_id)
+    })
+}
+
+pub fn Roster.account_view(r: Roster, idx: u64, local: Local) -> AccountView {
+    let entry: AccountEntry = r.accounts[idx].clone()
+    let searching: bool = !is_blank(r.search)
+    let characters: Vec<CharacterView> = []
+    let playable: Vec<(str, str)> = []
+    let week: i64 = 0
+    let any_visible: bool = false
+    for c in Roster.sorted_characters(r, idx) {
+        if Roster.character_view(r, entry.account.id, c.id, local) is .Some(row) {
+            week += row.week
+            if row.visible {
+                any_visible = true
+                if !row.hidden && !row.running && row.ready {
+                    playable.push((row.account_id.clone(), row.id.clone()))
+                }
+            }
+            characters.push(row)
+        }
+    }
+    let count: u64 = characters.len()
+    let tally: str = if count == 0 {
+        "No characters yet"
+    } else if count == 1 {
+        "1 character"
+    } else {
+        "$count characters"
+    }
+    let summary: str = match playday_format(week) {
+        .Some(text) => "$tally · $text this week"
+        .None => tally.clone()
+    }
+    let hidden: u64 = hidden_count(entry.account)
+    let hidden_link: str = if entry.show_hidden {
+        "Hide them again"
+    } else if hidden == 1 {
+        "Show 1 hidden character"
+    } else {
+        "Show $hidden hidden characters"
+    }
+    AccountView {
+        id: entry.account.id.clone()
+        name: entry.account.name.clone()
+        characters: characters
+        tally: tally
+        summary: summary
+        playable: playable
+        hidden_count: hidden
+        hidden_offered: hidden > 0 && !searching
+        matched: !searching || any_visible
+        hidden_link: hidden_link
+        show_hidden: entry.show_hidden
+        expired: entry.expired
+    }
+}
+
+pub fn Roster.account_views(r: Roster, local: Local) -> Vec<AccountView> {
+    let out: Vec<AccountView> = []
+    for idx in 0..r.accounts.len() {
+        out.push(Roster.account_view(r, idx, local))
+    }
+    out
+}

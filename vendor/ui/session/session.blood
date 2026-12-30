@@ -1,0 +1,78 @@
+namespace ui
+
+pub struct Session<Msg> {
+    pub scene: ui.Scene<Msg>
+    pub window: u64
+    pub dirty: bool = true
+}
+
+pub fn Session.open<Msg>(cap: u64, w: f32, h: f32) -> ui.Session<Msg> {
+    ui.Session.open_in<Msg>(1u64, cap, w, h)
+}
+
+pub fn Session.open_in<Msg>(window: u64, cap: u64, w: f32, h: f32) -> ui.Session<Msg> {
+    ui.Session<Msg> { scene: ui.Scene.open_in<Msg>(window, cap, w, h), window, dirty: true }
+}
+
+pub fn Session.wakeup<Msg>(s: ui.Session<Msg>) -> ui.Wakeup {
+    if s.dirty || s.scene.wants_frame_now() { return .Now }
+    match s.scene.next_deadline_ns() {
+        .Some(deadline_ns) => .At { deadline_ns }
+        .None => .Idle
+    }
+}
+
+pub fn Session.now_ns<Msg>(s: ui.Session<Msg>) -> u64 { s.scene.now_ns }
+
+pub fn Session.sync_clock<Msg>(mut s: ui.Session<Msg>, now_ns: u64) {
+    if now_ns == 0u64 { return }
+    if s.scene.now_ns == 0u64 {
+        s.scene.rebase_clock(now_ns)
+    } else if now_ns > s.scene.now_ns {
+        s.scene.now_ns = now_ns
+        let _ = s.scene.clock.advance(now_ns)
+    }
+}
+
+pub fn Session.quit<Msg>(s: ui.Session<Msg>) -> bool { s.scene.quit }
+
+pub fn Session.invalidate<Msg>(mut s: ui.Session<Msg>) {
+    s.dirty = true
+    s.scene.invalidate()
+}
+
+pub fn Session.set_motion<Msg>(mut s: ui.Session<Msg>, pref: ui.MotionPref) {
+    s.scene.prefer(pref)
+}
+
+pub fn Session.accepts_tick<Msg>(s: ui.Session<Msg>, ev: ui.engine.HostEvent) -> bool {
+    !(ev.kind == ui.engine.EV_TICK && ev.t_ns < s.scene.now_ns)
+}
+
+pub fn Session.has_work<Msg>(s: ui.Session<Msg>) -> bool {
+    s.dirty || !(s.scene.pending is ui.engine.FrameKind.Idle) || s.scene.staged || s.scene.needs_routes_step()
+}
+
+pub fn Session.cmd_floor<Msg>(s: ui.Session<Msg>) -> u64 { s.scene.cmd_pending.len() }
+
+pub fn Session.take_cmds<Msg>(mut s: ui.Session<Msg>) -> ui.Cmds<Msg> {
+    s.dirty = true
+    s.scene.staged = false
+    ui.dispatch_prepare(mut s.scene)
+}
+
+pub fn Session.queue_cmds<Msg>(mut s: ui.Session<Msg>, move sink: ui.Cmds<Msg>) {
+    ui.dispatch_enqueue(mut s.scene, move sink)
+}
+
+pub fn Session.next_send<Msg>(mut s: ui.Session<Msg>, floor: u64) -> Option<Msg> {
+    pop_next_send_at(mut s.scene, floor, .BeforeDraw)
+}
+
+pub fn Session.abort_cmds<Msg>(mut s: ui.Session<Msg>, floor: u64) {
+    if s.scene.cmd_pending.len() > floor {
+        s.scene.cmd_pending.truncate(floor)
+    }
+    s.scene.staged = false
+    s.dirty = true
+}

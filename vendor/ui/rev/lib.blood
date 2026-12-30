@@ -1,0 +1,47 @@
+namespace ui.rev
+
+priv fn next_rev_stamp() -> u64 {
+    let id = std.sync.next_unique_id()
+    if id == 0u64 { std.sync.next_unique_id() } else { id }
+}
+
+pub struct Inner<T> { priv value: T, priv stamp: u64 }
+
+pub fn Inner.new<T: std.Clone + std.Storable>(move value: T) -> ui.rev.Inner<T> {
+    ui.rev.Inner<T> { value: move value, stamp: next_rev_stamp() }
+}
+
+@inline(always)
+pub fn Inner.stamp<T>(r: ui.rev.Inner<T>) -> u64 { r.stamp }
+
+@inline(always)
+pub fn Inner.get<T>(r: ui.rev.Inner<T>) -> view T from { r } { r.value }
+
+pub fn Inner.edit<T, R: ?Discard>(mut r: ui.rev.Inner<T>, f: |mut T| -> R from { f } fails E) -> R fails E {
+    r.stamp = next_rev_stamp()
+    f(mut r.value)?
+}
+
+pub fn Inner.set<T>(mut r: ui.rev.Inner<T>, move value: T) {
+    r.stamp = next_rev_stamp()
+    r.value = move value
+}
+
+pub fn Inner.replace<T>(mut r: ui.rev.Inner<T>, move value: T) -> T {
+    r.stamp = next_rev_stamp()
+    let old = move r.value
+    r.value = move value
+    old
+}
+
+pub fn Inner.set_if_changed<T: std.Eq>(mut r: ui.rev.Inner<T>, move value: T) -> bool {
+    if r.value == value { return false }
+    r.stamp = next_rev_stamp()
+    r.value = move value
+    true
+}
+
+pub fn Inner.into_inner<T>(move r: ui.rev.Inner<T>) -> T {
+    let ui.rev.Inner { value, stamp: _ } = move r
+    move value
+}

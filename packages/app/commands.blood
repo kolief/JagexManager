@@ -1,0 +1,116 @@
+namespace jm.app
+
+pub fn App.act(mut a: App, command: jm.core.Command, mut c: ui.Cmds<Msg>) needs { Host } {
+    if a.closed { return }
+    if !a.opened {
+        a.waiting = .Some(command.clone())
+        return
+    }
+    let target = command.target ?? ""
+    match command.kind {
+        .Play => {
+            let .Some((account, id)) = a.roster.find_character(target) else {
+                a.restore()
+                a.say("The character for this shortcut is no longer in JagexManager.")
+                return
+            }
+            let _ = account
+            if !a.roster.running.contains(id) {
+                a.play(id, true, mut c)
+            } else if !a.focus_client(id) {
+                a.restore()
+            }
+        }
+        .PlayGroup => {
+            if a.group(target) is .Some(group) {
+                a.play_group(group.name, true, mut c)
+            } else {
+                a.restore()
+                a.say("There is no group called $target any more, so its shortcut does nothing.")
+            }
+        }
+        .Open => a.restore()
+    }
+}
+
+pub fn App.open(mut a: App, mut c: ui.Cmds<Msg>) -> bool needs { Host } {
+    let fatal: Option<str> = .None
+    let damaged = false
+    let accounts: Vec<jm.core.Account> = try {
+        jm.win32.vault_load(a.paths.vault)?
+    } catch {
+        jm.core.BackupError { .. } => {
+            damaged = true
+            []
+        }
+        jm.win32.Win32Error { message, .. } => {
+            fatal = .Some(message)
+            []
+        }
+        std.sys.IoError { path, kind } => {
+            fatal = .Some(jm.win32.io_text(std.sys.IoError { path, kind }))
+            []
+        }
+    }
+    if damaged {
+        try {
+            let aside = jm.win32.vault_set_aside(a.paths.vault, jm.win32.utc_stamp())?
+            a.say("The saved accounts were damaged and have been moved to $aside. Add your accounts again.")
+        } catch {
+            std.sys.IoError { path, kind } => fatal = .Some(jm.win32.io_text(std.sys.IoError { path, kind }))
+        }
+    }
+    if fatal is .Some(text) {
+        jm.win32.warn(a.hwnd, "The saved accounts could not be opened, so JagexManager will close to keep them safe.\n\n$text\n\nClose whatever is using the file and start JagexManager again.", title_text())
+        return false
+    }
+    let next = jm.core.Roster.from_accounts(accounts)
+    next.sort = a.settings.sort
+    next.keep_placement = a.settings.keep_placement
+    next.arrange()
+    a.roster = move next
+    jm.win32.clear_profiles(a.paths.data)
+    a.opened = true
+    a.apply_hotkeys()
+    let waiting = std.mem.replace(mut a.waiting, .None)
+    if waiting is .Some(command) { a.act(command, mut c) }
+    a.fresh = true
+    a.refresh_all(.Loaded, mut c)
+    true
+}
+
+pub fn title_text() -> str { "JagexManager ${jm.core.VERSION}" }
+
+pub fn App.show_jumps(mut a: App) needs { Host } {
+    if a.paths.program.is_empty() { return }
+    let list: Vec<jm.win32.Jump> = []
+    for g in a.roster.groups() {
+        let command = jm.core.Command { kind: .PlayGroup, target: .Some(g.name.clone()) }
+        list.push(jm.win32.Jump { category: "Groups", title: "Play ${g.name}", arguments: jm.core.command_arguments(command) })
+    }
+    for (_, id) in a.roster.recent() {
+        if a.character(id) is .Some(row) {
+            let command = jm.core.Command { kind: .Play, target: .Some(id.clone()) }
+            list.push(jm.win32.Jump { category: "Recently played", title: "Play ${row.name}", arguments: jm.core.command_arguments(command) })
+        }
+    }
+    let text = ""
+    for j in list { text.push("${j.category}\t${j.title}\t${j.arguments}\n") }
+    if text == a.jumps { return }
+    a.jumps = text
+    let _ = jm.win32.show_jumps(a.paths.program, list)
+}
+
+pub fn App.create_shortcut(mut a: App, name: str, command: jm.core.Command) needs { Host } {
+    if a.paths.program.is_empty() {
+        a.say("JagexManager could not find its own program file, so it cannot make a shortcut.")
+        return
+    }
+    a.say(try {
+        let made = jm.win32.shortcut_create(desktop(), "Play $name", a.paths.program, jm.core.command_arguments(command), "Play $name with JagexManager")?
+        let file = file_name(made)
+        "Added ${file[0..file.len() - 4]} to your desktop. It stops working if you move JagexManager.exe."
+    } catch {
+        jm.win32.Win32Error { .. } => "The shortcut could not be added to your desktop."
+    })
+}

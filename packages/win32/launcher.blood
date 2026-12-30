@@ -1,0 +1,311 @@
+namespace jm.win32
+
+@derive(Eq)
+pub struct LauncherError {
+    pub message: str
+}
+
+priv const LAUNCHER_NONCE_SIZE: u64 = 12
+priv const LAUNCHER_TAG_SIZE: u64 = 16
+priv const LAUNCHER_KEY_SIZE: u64 = 32
+
+pub struct Launcher {
+    pub folder: str
+    priv key: Vec<u8>
+}
+
+priv fn unfamiliar() -> LauncherError {
+    LauncherError {
+        message: "This version of the Jagex Launcher stores its sign-in in a way JagexManager does not understand."
+    }
+}
+
+priv fn decode_base64(text: [u8]) -> Vec<u8> fails { std.Malformed } {
+    let packed: Vec<u8> = []
+    for b in text {
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            packed.push(b)
+        }
+    }
+    std.enc.base64_decode_vec(packed, std.enc.Base64.Standard)?
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let found = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    !(found.kind is .Dir)
+}
+
+priv fn io_error(e: std.sys.IoError) -> LauncherError {
+    LauncherError { message: io_text(e) }
+}
+
+pub fn Launcher.default_folder() -> str needs { std.sys.Env } {
+    let local_app_data = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    join_path(local_app_data, "Jagex Launcher")
+}
+
+pub fn Launcher.location() -> str needs { std.sys.Env } {
+    let pf86 = std.sys.Env.var("ProgramFiles(x86)") ?? r"C:\Program Files (x86)"
+    join_path(join_path(pf86, "Jagex Launcher"), "JagexLauncher.exe")
+}
+
+pub fn Launcher.installed() -> bool needs { std.sys.Env, std.sys.Fs } {
+    is_file(Launcher.location())
+}
+
+pub fn Launcher.new(folder: str, move key: Vec<u8>) -> Launcher fails { LauncherError } {
+    if key.len() != LAUNCHER_KEY_SIZE {
+        fail unfamiliar()
+    }
+    Launcher {
+        folder: folder.clone()
+        key: key
+    }
+}
+
+pub fn Launcher.read_key() -> Option<Vec<u8>> needs { Win32Sys } fails { LauncherError } {
+    let buf = Vec.filled(256, 0u8)
+    let out_len: u64 = 0
+    let rc = Win32Sys.cred_read_jagex(mut buf, mut out_len)
+    if rc == -2 {
+        return .None
+    }
+    let blob: Vec<u8> = if rc == 0 {
+        buf.slice(0, out_len)
+    } else if rc == 1 && out_len > 0 {
+        let buf2 = Vec.filled(out_len, 0u8)
+        let out_len2: u64 = 0
+        let rc2 = Win32Sys.cred_read_jagex(mut buf2, mut out_len2)
+        if rc2 != 0 {
+            fail LauncherError { message: "Could not read Jagex Safe Storage credential." }
+        }
+        buf2.slice(0, out_len2)
+    } else {
+        fail LauncherError { message: "Could not read Jagex Safe Storage credential." }
+    }
+
+    let decoded = decode_base64(blob) catch {
+        std.Malformed { .. } => fail unfamiliar()
+    }
+    if decoded.len() != LAUNCHER_KEY_SIZE {
+        fail unfamiliar()
+    }
+    .Some(decoded)
+}
+
+pub fn Launcher.find() -> Option<Launcher> needs { Win32Sys, std.sys.Env } fails { LauncherError } {
+    let .Some(key) = Launcher.read_key()? else {
+        return .None
+    }
+    .Some(Launcher {
+        folder: Launcher.default_folder()
+        key: key
+    })
+}
+
+pub fn Launcher.running() -> bool needs { Win32Sys } {
+    Win32Sys.launcher_running() != 0
+}
+
+pub fn Launcher.close(program: str) needs { LauncherSys } fails { LauncherError } {
+    if LauncherSys.launcher_close(std.bytes.of_str(program)) == 0 {
+        fail LauncherError {
+            message: "The Jagex Launcher could not be closed. Close it yourself, then try again."
+        }
+    }
+}
+
+pub fn Launcher.start() needs { Win32Sys, std.sys.Env } fails { LauncherError } {
+    let loc = Launcher.location()
+    let error: u32 = 0
+    if Win32Sys.launcher_start(std.bytes.of_str(loc), mut error) == 0 {
+        fail LauncherError { message: start_error(loc, error) }
+    }
+}
+
+priv fn creds_path(l: Launcher) -> str {
+    join_path(join_path(l.folder, "auth"), "creds")
+}
+
+priv fn cache_path(l: Launcher) -> str {
+    join_path(l.folder, "cache.bin")
+}
+
+pub fn Launcher.encrypt(l: Launcher, plain: [u8]) -> str needs { std.sys.Random } fails { LauncherError } {
+    let nonce = std.sys.Random.bytes(LAUNCHER_NONCE_SIZE) catch {
+        std.os.Errno { .. } => fail LauncherError { message: "Could not generate encryption nonce." }
+    }
+    let aad: Vec<u8> = []
+    let sealed = std.bytes.Bytes.with_capacity(plain.len + LAUNCHER_TAG_SIZE)
+    std.crypto.aes_gcm_seal(l.key, nonce, aad, plain, mut sealed) catch {
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => fail LauncherError { message: "Could not encrypt Jagex Launcher credentials." }
+    }
+    let nonce_b64 = std.enc.base64_str(nonce, std.enc.Base64.Standard)
+    let sealed_b64 = std.enc.base64_str(sealed, std.enc.Base64.Standard)
+    "${nonce_b64}:${sealed_b64}"
+}
+
+pub fn Launcher.decrypt(l: Launcher, text: str) -> Vec<u8> fails { LauncherError } {
+    let trimmed = text.trim()
+    let parts = trimmed.split(":")
+    if parts.len() != 2 {
+        fail unfamiliar()
+    }
+    let nonce = decode_base64(std.bytes.of_str(parts[0])) catch {
+        std.Malformed { .. } => fail LauncherError {
+            message: "The Jagex Launcher's sign-in could not be read. Open the launcher and sign in there once."
+        }
+    }
+    let sealed = decode_base64(std.bytes.of_str(parts[1])) catch {
+        std.Malformed { .. } => fail LauncherError {
+            message: "The Jagex Launcher's sign-in could not be read. Open the launcher and sign in there once."
+        }
+    }
+    if nonce.len() != LAUNCHER_NONCE_SIZE || sealed.len() < LAUNCHER_TAG_SIZE {
+        fail unfamiliar()
+    }
+    let aad: Vec<u8> = []
+    let plain = std.bytes.Bytes.with_capacity(sealed.len() - LAUNCHER_TAG_SIZE)
+    std.crypto.aes_gcm_open(l.key, nonce, aad, sealed, mut plain) catch {
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => fail LauncherError {
+            message: "The Jagex Launcher's sign-in could not be read. Open the launcher and sign in there once."
+        }
+    }
+    std.bytes.Bytes.into_vec(move plain)
+}
+
+priv fn parse_creds_json(plain: [u8]) -> Option<jm.core.Credentials> fails { LauncherError } {
+    let whole = std.json.Cursor.new(plain)
+    whole.skip_value() catch { std.json.Bad { .. } => fail unfamiliar() }
+    if !whole.at_end() {
+        fail unfamiliar()
+    }
+    let root = std.json.Cursor.new(plain)
+    let cur = root
+    let list_cur: Option<std.json.Cursor> = .None
+
+    let first = cur.next_field() catch { std.json.Bad { .. } => fail unfamiliar() }
+    loop (item: Option<std.json.Field> = first) {
+        let .Some(f) = item else {
+            break
+        }
+        if f.key_eq("credentialsList") {
+            list_cur = .Some(f.value)
+        } else if f.key_eq("gameSessionId") {
+        } else {
+            fail unfamiliar()
+        }
+        let next = cur.next_field() catch { std.json.Bad { .. } => fail unfamiliar() }
+        continue(next)
+    }
+
+    let .Some(arr) = list_cur else {
+        fail unfamiliar()
+    }
+
+    let arr_cur = arr
+    let first_elem = arr_cur.next_elem() catch { std.json.Bad { .. } => fail unfamiliar() }
+    let .Some(entry) = first_elem else {
+        return .None
+    }
+    let second_elem = arr_cur.next_elem() catch { std.json.Bad { .. } => fail unfamiliar() }
+    if second_elem.is_some() {
+        fail unfamiliar()
+    }
+
+    let entry_cur = entry
+    let access_token: str = ""
+    let refresh_token: str = ""
+    let id_token: str = ""
+
+    let ef = entry_cur.next_field() catch { std.json.Bad { .. } => fail unfamiliar() }
+    loop (item: Option<std.json.Field> = ef) {
+        let .Some(f) = item else {
+            break
+        }
+        if f.key_eq("accessToken") {
+            access_token = f.value.as_str() catch { std.json.Bad { .. } => fail unfamiliar() }
+        } else if f.key_eq("refreshToken") {
+            refresh_token = f.value.as_str() catch { std.json.Bad { .. } => fail unfamiliar() }
+        } else if f.key_eq("idToken") {
+            id_token = f.value.as_str() catch { std.json.Bad { .. } => fail unfamiliar() }
+        } else if f.key_eq("accessTokenExpiry") {
+        } else {
+            fail unfamiliar()
+        }
+        let next = entry_cur.next_field() catch { std.json.Bad { .. } => fail unfamiliar() }
+        continue(next)
+    }
+
+    let credentials = jm.core.Credentials {
+        access_token: access_token
+        refresh_token: refresh_token
+        id_token: id_token
+    }
+    if !credentials.complete() {
+        fail unfamiliar()
+    }
+    .Some(credentials)
+}
+
+pub fn Launcher.read(l: Launcher) -> Option<jm.core.Credentials> needs { std.sys.Fs } fails { LauncherError } {
+    let path = creds_path(l)
+    if !is_file(path) {
+        return .None
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path, kind } => fail io_error(std.sys.IoError { path, kind })
+        std.Malformed { .. } => fail LauncherError {
+            message: "The Jagex Launcher's sign-in could not be read. Open the launcher and sign in there once."
+        }
+    }
+    let plain = l.decrypt(text)?
+    parse_creds_json(plain)?
+}
+
+pub fn Launcher.write(
+    l: Launcher,
+    credentials: jm.core.Credentials,
+    session_id: str
+) needs { std.sys.Fs, std.sys.Random, Win32Sys } fails { LauncherError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("credentialsList")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("accessToken", credentials.access_token)
+    w.field_str("refreshToken", credentials.refresh_token)
+    w.field_str("idToken", credentials.id_token)
+    w.field_u64("accessTokenExpiry", 0)
+    w.end_object()
+    w.end_array()
+    w.field_str("gameSessionId", session_id)
+    w.end_object()
+    let json_bytes = std.json.Writer.finish_bytes(move w)
+
+    let encrypted = l.encrypt(json_bytes)?
+    remove_file(cache_path(l))?
+    jm.core.disk_replace(creds_path(l), std.bytes.of_str(encrypted)) catch {
+        std.sys.IoError { path, kind } => fail io_error(std.sys.IoError { path, kind })
+    }
+}
+
+pub fn Launcher.clear(l: Launcher) needs { std.sys.Fs, Win32Sys } fails { LauncherError } {
+    remove_file(cache_path(l))?
+    remove_file(creds_path(l))?
+}
+
+priv fn remove_file(path: str) needs { std.sys.Fs, Win32Sys } fails { LauncherError } {
+    if is_file(path) {
+        let error = Win32Sys.delete_file(std.bytes.of_str(path))
+        if error == 5 {
+            fail LauncherError { message: "Access to the path '$path' is denied." }
+        }
+        if error == 32 {
+            fail LauncherError { message: "The process cannot access the file '$path' because it is being used by another process." }
+        }
+        if error != 0 && error != 2 {
+            fail LauncherError { message: error_text(error) }
+        }
+    }
+}

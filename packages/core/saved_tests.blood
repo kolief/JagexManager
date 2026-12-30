@@ -1,0 +1,279 @@
+namespace jm.core
+
+priv const BARE: str = "[{\"Id\":\"u\",\"Name\":\"n\",\"SessionId\":\"s\",\"Characters\":[]}]"
+
+priv fn vault_with(member: str) -> str {
+    "[{\"Id\":\"u\",\"Name\":\"n\",\"SessionId\":\"s\",\"Characters\":[],$member}]"
+}
+
+priv fn opened(json: str) -> Account fails { BackupError } {
+    let all: Vec<Account> = accounts_from_json(json)?
+    assert(all.len() == 1)
+    all[0].clone()
+}
+
+priv fn choosing(program: str) -> Preference {
+    let p = Preference.empty()
+    p.choice = .Some(program.clone())
+    p
+}
+
+priv fn mine() -> Settings {
+    let s = Settings.defaults()
+    s.custom = [Program { name: "HDOS", path: "C:\\Games\\HDOS\\hdos.exe", arguments: "" }]
+    s.options.insert("RuneLite", "--profile=Main")
+    s.theme = .Dark
+    s.gap = 10
+    s.use_hotkeys = true
+    s.show_levels = false
+    s
+}
+
+priv fn chosen_player() -> Account {
+    let account = player()
+    let main = Preference.empty()
+    main.choice = .Some("HDOS")
+    main.nickname = .Some("Mainy")
+    main.options = .Some("--debug")
+    main.hidden = true
+    main.groups = ["Bossing"]
+    main.note = .Some("Quest cape soon")
+    main.played_unix = .Some(NOW)
+    main.placement = .Some(Placement { normal: Area { left: 1, top: 2, width: 800, height: 600 }, maximised: false })
+    main.playtime = [PlayDay { year: 2026, month: 11, day: 20, seconds: 60 }]
+    let alt = Preference.empty()
+    alt.played_unix = .Some(NOW)
+    account.preferences.insert("c1", main)
+    account.preferences.insert("c2", alt)
+    account.credentials = .Some(Credentials { access_token: "access-secret", refresh_token: "refresh-secret", id_token: "id-secret" })
+    account
+}
+
+priv fn refused_backup(text: str) -> bool {
+    let read = try backup_read(text, sample_known())
+    read.is_err()
+}
+
+test "vault without preferences loads with none" {
+    for json in [
+        BARE.clone(),
+        vault_with("\"Preferences\":null"),
+        vault_with("\"Preferences\":{\"c1\":null,\"c2\":{}}"),
+        vault_with("\"Choices\":null"),
+        vault_with("\"Choices\":{\"c1\":null,\"c2\":7,\"c3\":\" \"}"),
+        vault_with("\"Choices\":[\"RuneLite\"]"),
+        vault_with("\"Choices\":\"RuneLite\""),
+    ] {
+        assert(opened(json)?.preferences.is_empty())
+    }
+}
+
+test "half filled accounts count as damage" {
+    for json in [
+        "null",
+        "[null]",
+        "[{\"Id\":\"user-1\"}]",
+        "[{\"Id\":\"u\",\"Name\":\"n\",\"SessionId\":\"s\",\"Characters\":[null]}]",
+        "[{\"Id\":\"u\",\"Name\":\"n\",\"SessionId\":\"s\",\"Characters\":[{\"accountId\":\"c1\"}]}]",
+    ] {
+        let read = try accounts_from_json(json)
+        assert(read.is_err())
+    }
+}
+
+test "choices saved by earlier versions become preferences" {
+    let account = opened(vault_with("\"Choices\":{\"c1\":\"RuneScape 3\",\"c2\":\"RuneLite\"}"))?
+    assert(account.preferences.lookup("c1") == .Some(choosing("RuneScape 3")))
+    assert(account.preferences.lookup("c2") == .Some(choosing("RuneLite")))
+    let again = accounts_to_json([account])
+    assert(!again.contains("Choices"))
+    assert(opened(again)?.preferences.lookup("c2") == .Some(choosing("RuneLite")))
+}
+
+test "choices and preferences saved together are merged" {
+    let account = opened(vault_with(r#""Choices":{"c1":"RuneLite","c2":"Old School RuneScape","c3":"RuneLite"},
+        "Preferences":{"c1":{"Nickname":" Iron ","Options":"--profile=Iron","Hidden":false},"c3":{"Choice":"RuneScape 3"},"c4":{"Hidden":true},"c5":{"Nickname":"  "}}"#))?
+    let first = choosing("RuneLite")
+    first.nickname = .Some("Iron")
+    first.options = .Some("--profile=Iron")
+    assert(account.preferences.lookup("c1") == .Some(first))
+    assert(account.preferences.lookup("c2") == .Some(choosing("Old School RuneScape")))
+    assert(account.preferences.lookup("c3") == .Some(choosing("RuneScape 3")))
+    assert((account.preferences.lookup("c4") ?? Preference.empty()).hidden)
+    assert(!account.preferences.contains("c5"))
+}
+
+test "stores only the three tokens" {
+    let held = signed("user-1", 1, "r")
+    let json = accounts_to_json([holding(player(), held)])
+    let root = std.json.Cursor.new(json)
+    assert(json_array(root))
+    let .Some(first) = root.next_elem()? else {
+        assert(false)
+        return
+    }
+    let .Some(credentials) = json_field(first, "Credentials") else {
+        assert(false)
+        return
+    }
+    assert(json_object(credentials))
+    let names: Vec<str> = []
+    while credentials.next_field()? is .Some(token) {
+        names.push(token.key_str()?)
+    }
+    assert(names == ["AccessToken", "RefreshToken", "IdToken"])
+    assert(opened(json)?.credentials == .Some(held))
+}
+
+test "incomplete credentials load as none" {
+    let full = make_jwt("{\"sub\":\"u\",\"iat\":1}")
+    let undated = make_jwt("{\"sub\":\"u\"}")
+    for held in [
+        "null",
+        "{\"AccessToken\":\"a\",\"IdToken\":\"$full\"}",
+        "{\"AccessToken\":\"a\",\"RefreshToken\":\"\",\"IdToken\":\"$full\"}",
+        "{\"AccessToken\":\"a\",\"RefreshToken\":\"r\"}",
+        "{\"AccessToken\":\"a\",\"RefreshToken\":\"r\",\"IdToken\":\"$undated\"}",
+        "{\"AccessToken\":\"a\",\"RefreshToken\":\"r\",\"IdToken\":\"not a token\"}",
+    ] {
+        assert(opened(vault_with("\"Credentials\":$held"))?.credentials is .None)
+    }
+    assert(opened(BARE)?.credentials is .None)
+}
+
+test "groups written as null load as none" {
+    let account = opened(vault_with("\"Preferences\":{\"c1\":{\"Hidden\":true,\"Groups\":null},\"c2\":{\"Groups\":[null,\" \",\"Main\"]}}"))?
+    let hidden = Preference.empty()
+    hidden.hidden = true
+    assert(account.preferences.lookup("c1") == .Some(hidden))
+    assert((account.preferences.lookup("c2") ?? Preference.empty()).groups == ["Main"])
+}
+
+test "round trips notes, windows and playtime" {
+    let account = player()
+    let pref = Preference.empty()
+    pref.note = .Some("Quest cape soon")
+    pref.placement = .Some(Placement { normal: Area { left: -1900, top: 20, width: 1024, height: 768 }, maximised: true })
+    pref.playtime = [PlayDay { year: 2026, month: 11, day: 20, seconds: 5400 }]
+    account.preferences.insert("c1", pref.clone())
+    assert(opened(accounts_to_json([account]))?.preferences.lookup("c1") == .Some(pref))
+}
+
+test "unusable windows and playtime are dropped" {
+    for pref in [
+        "{\"Placement\":{\"Normal\":{\"Left\":0,\"Top\":0,\"Width\":0,\"Height\":600},\"Maximised\":false},\"Playtime\":[null,{\"Date\":\"2026-11-20\",\"Seconds\":0}]}",
+        "{\"Placement\":null,\"Playtime\":null,\"Note\":\"  \"}",
+    ] {
+        assert(opened(vault_with("\"Preferences\":{\"c1\":$pref}"))?.preferences.is_empty())
+    }
+}
+
+test "a backup restores settings and each character's choices" {
+    let restored = backup_read(backup_write(mine(), [chosen_player()]), sample_known())?
+    assert(Settings.same(restored.settings, mine()))
+    assert(restored.characters.keys() == ["c1"])
+    let expected = Preference.empty()
+    expected.choice = .Some("HDOS")
+    expected.nickname = .Some("Mainy")
+    expected.options = .Some("--debug")
+    expected.hidden = true
+    expected.groups = ["Bossing"]
+    expected.note = .Some("Quest cape soon")
+    assert(restored.characters.lookup("c1") == .Some(expected))
+}
+
+test "a backup leaves out sign-ins, sessions and history" {
+    let text = backup_write(mine(), [chosen_player()])
+    for word in ["secret", "session-1", "\"Played\"", "\"Placement\"", "\"Playtime\"", "\"c2\""] {
+        assert(!text.contains(word))
+    }
+    for word in ["\"Choice\"", "\"Nickname\"", "\"Options\"", "\"Hidden\"", "\"Groups\"", "\"Note\""] {
+        assert(text.contains(word))
+    }
+}
+
+test "refuses files that are not backups" {
+    for text in [
+        "",
+        "[]",
+        "{}",
+        "{\"JagexManager\":2,\"Settings\":{}}",
+        "{\"JagexManager\":\"1\",\"Settings\":{}}",
+        "{\"JagexManager\":1}",
+        "{\"JagexManager\":1,\"Settings\":[]}",
+        "{\"JagexManager\":1,\"Settings\":{},\"Characters\":{\"c1\":{\"Hidden\":\"yes\"}}}",
+    ] {
+        assert(refused_backup(text))
+    }
+}
+
+test "drops characters with values too long to type" {
+    let nick = make_str_of_len("n", 33)
+    let group = make_str_of_len("g", 33)
+    let note = make_str_of_len("x", 201)
+    let restored = backup_read("{\"JagexManager\":1,\"Settings\":{},\"Characters\":{\"c1\":{\"Nickname\":\"$nick\"},\"c2\":{\"Groups\":[\"$group\"]},\"c3\":{\"Note\":\"$note\"},\"c4\":{\"Nickname\":\" Fine \",\"Groups\":[null,\" A \",\"a\"]},\"\":{\"Nickname\":\"Nobody\"},\"c5\":{}}}", sample_known())?
+    assert(restored.characters.keys() == ["c4"])
+    let fine = Preference.empty()
+    fine.nickname = .Some("Fine")
+    fine.groups = ["A"]
+    assert(restored.characters.lookup("c4") == .Some(fine))
+}
+
+test "refuses backups larger than a megabyte" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/files")?
+        std.sys.write_text("/files/big.json", make_str_of_len("                ", BACKUP_SIZE_LIMIT / 16 + 1))?
+        let read: Option<BackupData> = try backup_load("/files/big.json", sample_known())
+        assert(read is .None)
+    }
+}
+
+test "refuses clients and options with hidden characters" {
+    let long = make_str_of_len("x", OPTIONS_LIMIT + 1)
+    let named = make_str_of_len("n", 101)
+    for settings in [
+        "{\"Custom\":[{\"Name\":\"HDOS\",\"Path\":\"C:\\\\Games\\\\exe.\\u202Egnp\"}]}",
+        "{\"Custom\":[{\"Name\":\"HD\\u0007OS\",\"Path\":\"C:\\\\Games\\\\hdos.exe\"}]}",
+        "{\"Options\":{\"RuneLite\":\"--debug\\u200F\"}}",
+        "{\"Options\":{\"RuneLite\":\"$long\"}}",
+        "{\"Custom\":[{\"Name\":\"HD\\u2028OS\",\"Path\":\"C:\\\\hdos.exe\"}]}",
+        "{\"Custom\":[{\"Name\":\"HD\\u2029OS\",\"Path\":\"C:\\\\hdos.exe\"}]}",
+        "{\"Custom\":[{\"Name\":\"$named\",\"Path\":\"C:\\\\hdos.exe\"}]}",
+    ] {
+        assert(refused_backup("{\"JagexManager\":1,\"Settings\":$settings}"))
+    }
+}
+
+test "drops characters with hidden characters or unusable client names" {
+    let long = make_str_of_len("r", 101)
+    let restored = backup_read("{\"JagexManager\":1,\"Settings\":{},\"Characters\":{\"c1\":{\"Options\":\"--debug\\u202E\"},\"c2\":{\"Nickname\":\"Fine\"},\"c3\":{\"Choice\":\"RuneLite\\n\\nNothing changes.\"},\"c4\":{\"Choice\":\"$long\"},\"c5\":{\"Choice\":\"RuneLite\"}}}", sample_known())?
+    assert(restored.characters.keys() == ["c2", "c5"])
+}
+
+test "saving replaces the file and leaves no draft" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("jm_core_")?
+        defer std.r#test.TempDir.close(move folder)?
+        let path = folder.join("nested/vault.bin")?
+        disk_replace(path, [1, 2, 3])?
+        disk_replace(path, [])?
+        assert(std.sys.Fs.read(path)?.is_empty())
+        assert(std.sys.Fs.list(folder.join("nested")?)?.len() == 1)
+        let taken = folder.join("nested/taken")?
+        std.sys.Fs.make_dir_all(taken)?
+        let saved = try disk_replace(taken, [1])
+        assert(saved.is_err())
+        assert(!std.sys.Fs.exists("$taken.tmp")?)
+    }
+}
+
+test "a loaded zone agrees with this computer's clock" {
+    provide { std.sys.Host } {
+        let start: i64 = 1767225600
+        let zone = Zone.load(start, start + 366 * DAY)?
+        for day in 0..366 {
+            let when: i64 = start + day.to_i64() * DAY
+            assert(zone.at(when) == zone_probe(when)?)
+        }
+    }
+}

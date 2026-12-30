@@ -1,0 +1,53 @@
+namespace ui
+
+pub const DISPLAY_HAS_NOTCH: u32 = 1u32
+
+pub const DISPLAY_IS_PRIMARY: u32 = 2u32
+
+pub const DISPLAY_TOP_LEFT_ORIGIN: u32 = 4u32
+
+@repr(C, nopad) @derive(abi.C, Copy)
+pub struct DisplayMetrics {
+    frame: simd<f32, 4>
+
+    visible: simd<f32, 4>
+
+    safe_insets: simd<f32, 4>
+
+    aux_top_left_w: f32
+
+    aux_top_right_w: f32
+
+    scale: f32
+
+    flags: u32
+}
+
+pub fn DisplayMetrics.zero() -> ui.DisplayMetrics {
+    let z = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+    ui.DisplayMetrics {
+        frame: z
+        visible: z
+        safe_insets: z
+        aux_top_left_w: 0.0
+        aux_top_right_w: 0.0
+        scale: 0.0
+        flags: 0u32
+    }
+}
+
+pub fn DisplayMetrics.has_notch(m: ui.DisplayMetrics) -> bool { (m.flags & ui.DISPLAY_HAS_NOTCH) != 0u32 }
+
+pub fn DisplayMetrics.is_primary(m: ui.DisplayMetrics) -> bool { (m.flags & ui.DISPLAY_IS_PRIMARY) != 0u32 }
+
+pub fn DisplayMetrics.top_left_origin(m: ui.DisplayMetrics) -> bool { (m.flags & ui.DISPLAY_TOP_LEFT_ORIGIN) != 0u32 }
+
+pub fn DisplayMetrics.frame_rect(m: ui.DisplayMetrics) -> ui.Rect {
+    let a = std.simd.f32x4.to_array(m.frame)
+    ui.Rect.new(a[0u64], a[1u64], a[2u64], a[3u64])
+}
+
+pub fn DisplayMetrics.visible_rect(m: ui.DisplayMetrics) -> ui.Rect {
+    let a = std.simd.f32x4.to_array(m.visible)
+    ui.Rect.new(a[0u64], a[1u64], a[2u64], a[3u64])
+}

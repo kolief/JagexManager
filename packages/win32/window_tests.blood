@@ -1,0 +1,178 @@
+namespace jm.win32
+
+test "work areas and screens agree" {
+    provide { Win32Sys } {
+        let areas = screens_work_areas()
+        assert areas.len() >= 1
+        for area in areas {
+            assert area.width > 0 && area.height > 0
+            let found = screen_at(area.left + 1, area.top + 1)
+            assert found.is_some()
+            if found is .Some(screen) {
+                assert screen.work == area
+                assert screen.bounds.width >= area.width && screen.bounds.height >= area.height
+            }
+        }
+    }
+}
+
+test "a missing window is not visible" {
+    provide { Win32Sys } {
+        assert !is_visible(0)
+        assert !is_minimised(0)
+        assert !activate_window(0)
+        assert window_area(0).is_none()
+    }
+}
+
+test "file_exists tells files from folders" {
+    provide { Win32Sys } {
+        assert file_exists(r"C:\Windows\System32\cmd.exe")
+        assert !file_exists(r"C:\Windows")
+        assert !file_exists("")
+    }
+}
+
+test "utc_stamp has the damaged file format" {
+    provide { Win32Sys } {
+        let stamp = utc_stamp()
+        assert stamp.len() == 15
+        assert stamp.byte(8) == '-'
+    }
+}
+
+test "inbox opens empty and closes without a tray icon" {
+    provide { Win32Sys } {
+        let inbox = Inbox.open()?
+        assert inbox.window() != 0
+        assert !inbox.tell("Title", "Text")
+        while inbox.poll() is .Some(note) {
+            assert note == .Look
+        }
+        inbox.close()
+    }
+}
+
+test "login redirects match only their own page" {
+    provide { Win32Sys } {
+        let code = code_redirects()
+        let token = token_redirects()
+        assert is_redirect("jagex:code=a,state=b", code)
+        assert is_redirect("JAGEX:code=a", code)
+        assert is_redirect("https://secure.runescape.com/m=weblogin/launcher-redirect?code=a&state=b", code)
+        assert is_redirect("https://secure.runescape.com:443/m=weblogin/launcher-redirect", code)
+        assert !is_redirect("https://secure.runescape.com/m=weblogin/launcher-redirect/more", code)
+        assert !is_redirect("https://secure.runescape.com.example.com/m=weblogin/launcher-redirect", code)
+        assert !is_redirect("http://secure.runescape.com/m=weblogin/launcher-redirect", code)
+        assert !is_redirect("https://secure.runescape.com/M=weblogin/launcher-redirect", code)
+        assert !is_redirect("http://localhost/#id_token=x", code)
+        assert is_redirect("http://localhost/#id_token=x", token)
+        assert is_redirect("http://localhost#id_token=x", token)
+        assert is_redirect("http://user@localhost:80/?error=x", token)
+        assert !is_redirect("http://localhost:8080/", token)
+        assert !is_redirect("http://localhost/page", token)
+        assert !is_redirect("https://localhost/", token)
+        assert !is_redirect("https://example.com/?next=http://localhost/", token)
+        assert !is_redirect("jagex:code=a", token)
+    }
+}
+
+test "login redirects agree with core" {
+    provide { Win32Sys } {
+        for url in [
+            "jagex:code=a,state=b",
+            "https://secure.runescape.com/m=weblogin/launcher-redirect?code=a",
+            "https://account.jagex.com/oauth2/auth?x=1",
+            "http://localhost/#id_token=x",
+            "http://localhost:81/",
+            "about:blank",
+            "",
+        ] {
+            assert is_redirect(url, code_redirects()) == jm.core.auth_is_code_redirect(url)
+            assert is_redirect(url, token_redirects()) == jm.core.auth_is_token_redirect(url)
+        }
+    }
+}
+
+test "page address shows only scheme and host" {
+    provide { Win32Sys } {
+        assert page_address("https://account.jagex.com/en-GB/login?secret=1") == "https://account.jagex.com"
+        assert page_address("https://user:pass@example.com:8443/a@b:c") == "https://example.com"
+        assert page_address("http://[::1]:80/") == "http://[::1]"
+        assert page_address("about:blank") == "about://"
+        assert page_address("") == ""
+        assert page_address("nothing") == ""
+    }
+}
+
+test "clear_profiles removes only login folders" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_profiles_")?
+            defer std.r#test.TempDir.close(move tmp)?
+            std.sys.Fs.make_dir_all(tmp.join(r"login-abc\EBWebView\Default")?)?
+            std.sys.Fs.write(tmp.join(r"login-abc\EBWebView\Default\Cookies")?, std.bytes.of_str("x"))?
+            std.sys.Fs.make_dir_all(tmp.join("fonts")?)?
+            std.sys.Fs.write(tmp.join("login-file")?, std.bytes.of_str("x"))?
+            clear_profiles(tmp.path())
+            assert !std.sys.Fs.exists(tmp.join("login-abc")?)?
+            assert std.sys.Fs.exists(tmp.join("fonts")?)?
+            assert std.sys.Fs.exists(tmp.join("login-file")?)?
+        }
+    }
+}
+
+test "shortcut keeps target arguments and description" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_link_")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let program = r"C:\Windows\System32\notepad.exe"
+            let path = shortcut_create(tmp.path(), "Play a/b: c. ", program, "--play \"c1\"", "Play a/b with JagexManager")?
+            assert path == "${tmp.path()}\\Play a_b_ c.lnk"
+            let raw = std.sys.Fs.read(path)?
+            for text in ["--play \"c1\"", "Play a/b with JagexManager", r"C:\Windows\System32"] {
+                assert holds_wide(raw, text)
+            }
+        }
+    }
+}
+
+priv fn holds_wide(raw: Vec<u8>, text: str) -> bool {
+    let n = text.len()
+    if raw.len() < n * 2 {
+        return false
+    }
+    for at in 0..(raw.len() - n * 2 + 1) {
+        let same = true
+        for i in 0..n {
+            if raw[at + i * 2] != text.byte(i) || raw[at + i * 2 + 1] != 0 {
+                same = false
+                break
+            }
+        }
+        if same {
+            return true
+        }
+    }
+    false
+}
+
+test "jump list is accepted by the shell" {
+    provide { Win32Sys } {
+        let program = exe_path() ?? ""
+        assert show_jumps(program, [
+            Jump { category: "Groups", title: "Play Mains", arguments: "--play-group \"Mains\"" },
+            Jump { category: "Recently played", title: "Play Zezima", arguments: "--play \"c1\"" },
+            Jump { category: "Groups", title: "Play Alts", arguments: "--play-group \"Alts\"" },
+        ])
+        assert show_jumps(program, [])
+    }
+}
+
+test "find_window ignores windows of other programs" {
+    provide { Win32Sys } {
+        assert find_window("Program Manager") == 0
+        assert find_window("No such window") == 0
+    }
+}

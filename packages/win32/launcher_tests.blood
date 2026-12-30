@@ -1,0 +1,143 @@
+namespace jm.win32
+
+priv fn token(claims: str) -> str {
+    let body = jm.core.base64url_encode(std.bytes.of_str(claims))
+    "e30.$body.sig"
+}
+
+priv fn player() -> jm.core.Credentials {
+    jm.core.Credentials {
+        access_token: "access"
+        refresh_token: "refresh"
+        id_token: token(r#"{"sub":"user-1","iat":100}"#)
+    }
+}
+
+priv fn seal(l: Launcher, folder: str, json: str) needs { std.sys.Fs, std.sys.Random } fails { LauncherError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(join_path(folder, "auth"))?
+    std.sys.Fs.write(join_path(folder, r"auth\creds"), std.bytes.of_str(l.encrypt(std.bytes.of_str(json))?))?
+}
+
+priv fn refused(l: Launcher) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = l.read()?
+        false
+    } catch {
+        LauncherError { .. } => true
+    }
+}
+
+test "launcher reads back what it wrote in the launcher's own format" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_launcher_")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let l = Launcher.new(tmp.path(), Vec.filled(32, 7u8))?
+            std.sys.Fs.write(tmp.join("cache.bin")?, std.bytes.of_str("other account"))?
+            l.write(player(), "session-1")?
+            assert l.read()? == .Some(player())
+            assert !std.sys.Fs.exists(tmp.join("cache.bin")?)?
+            let files = std.sys.Fs.list(tmp.join("auth")?)?
+            assert files.len() == 1
+            let plain = std.text.from_utf8(l.decrypt(std.sys.Fs.read_text(tmp.join(r"auth\creds")?)?)?)?
+            assert plain.contains("\"accessTokenExpiry\":0")
+            assert plain.contains("\"gameSessionId\":\"session-1\"")
+
+            let other = Launcher.new(tmp.path(), Vec.filled(32, 8u8))?
+            assert refused(other)
+
+            std.sys.Fs.write(tmp.join("cache.bin")?, std.bytes.of_str("characters"))?
+            l.clear()?
+            assert l.read()?.is_none()
+            assert !std.sys.Fs.exists(tmp.join("cache.bin")?)?
+            l.clear()?
+        }
+    }
+}
+
+test "a signed out launcher holds nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("jm_launcher_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let l = Launcher.new(tmp.path(), Vec.filled(32, 7u8))?
+        assert l.read()?.is_none()
+        for json in [r#"{"credentialsList":[]}"#, r#"{"credentialsList":[],"gameSessionId":"session-1"}"#] {
+            seal(l, tmp.path(), json)?
+            assert l.read()?.is_none()
+        }
+    }
+}
+
+test "an unfamiliar launcher file is refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("jm_launcher_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let l = Launcher.new(tmp.path(), Vec.filled(32, 7u8))?
+        let id = player().id_token
+        let one = "{\"accessToken\":\"a\",\"refreshToken\":\"r\",\"idToken\":\"$id\"}"
+        seal(l, tmp.path(), "{\"credentialsList\":[$one]}")?
+        assert !refused(l)
+        for json in [
+            "{\"credentialsList\":[$one],\"provider\":\"steam\"}",
+            "{\"credentialsList\":[{\"accessToken\":\"a\",\"refreshToken\":\"r\",\"idToken\":\"$id\",\"scope\":\"x\"}]}",
+            "{\"credentialsList\":[$one,$one]}",
+            "{\"credentialsList\":[{\"accessToken\":\"a\",\"idToken\":\"$id\"}]}",
+            "{\"credentialsList\":[{\"accessToken\":\"a\",\"refreshToken\":7,\"idToken\":\"$id\"}]}",
+            "{\"credentialsList\":[{\"accessToken\":\"a\",\"refreshToken\":\"r\",\"idToken\":\"not a token\"}]}",
+            "{\"credentialsList\":[{\"accessToken\":\"a\",\"refreshToken\":\"r\",\"idToken\":\"${token(r#"{"iat":1}"#)}\"}]}",
+            "{\"credentialsList\":[{\"accessToken\":\"a\",\"refreshToken\":\"r\",\"idToken\":\"${token(r#"{"sub":"user-1"}"#)}\"}]}",
+            "{\"credentialsList\":{}}",
+            "[]",
+            "not json",
+            "{\"credentialsList\":[$one]} x",
+        ] {
+            seal(l, tmp.path(), json)?
+            assert refused(l)
+        }
+    }
+}
+
+test "an unreadable launcher file is refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("jm_launcher_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let l = Launcher.new(tmp.path(), Vec.filled(32, 7u8))?
+        std.sys.Fs.make_dir_all(tmp.join("auth")?)?
+        for text in ["", "no separator", "AAAA:AAAA", "AAAAAAAAAAAAAAAA:not base64!"] {
+            std.sys.Fs.write(tmp.join(r"auth\creds")?, std.bytes.of_str(text))?
+            assert refused(l)
+        }
+    }
+}
+
+priv fn mark(path: str, flag: str) needs { Win32Sys } fails { Win32Error } {
+    let ch = jm.core.Character { id: "c1", name: "Main", membership: .None }
+    let client = Client.start(r"C:\Windows\System32\attrib.exe", "$flag \"$path\"", "s", ch)?
+    while client.running() {
+        sleep_ms(10)
+    }
+    Client.close(move client)
+}
+
+test "a cache that cannot be deleted leaves the sign-in alone" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_launcher_")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let l = Launcher.new(tmp.path(), Vec.filled(32, 7u8))?
+            l.write(player(), "session-1")?
+            let cache = tmp.join("cache.bin")?
+            std.sys.Fs.write(cache, std.bytes.of_str("characters"))?
+            mark(cache, "+R")?
+            let message = try {
+                l.write(jm.core.Credentials { refresh_token: "other", ..player() }, "session-1")?
+                ""
+            } catch {
+                LauncherError { message } => message
+            }
+            mark(cache, "-R")?
+            assert message == "Access to the path '$cache' is denied."
+            assert l.read()? == .Some(player())
+        }
+    }
+}

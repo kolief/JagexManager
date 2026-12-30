@@ -1,0 +1,30 @@
+Package {
+    name: "jm.app"
+    version: "0.5.0"
+    entry: "jm.app.main"
+    deps: [
+        Dep { name: "jm.core", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jm.win32", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+        Dep { name: "motion", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["jm_app_*"]
+        windows: Link {
+            c_sources: ["c/fonts.c", "c/window.c"]
+            libs: ["gdi32", "user32", "kernel32", "comctl32", "dwmapi", "shell32", "ole32", "advapi32", "uuid"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+    windows: Windows {
+        icon: "icon.ico"
+        product: "JagexManager"
+        description: "Manage multiple Jagex accounts and game clients"
+        company: "JagexManager"
+        copyright: "MIT License"
+    }
+}

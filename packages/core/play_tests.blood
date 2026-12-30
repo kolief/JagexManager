@@ -1,0 +1,446 @@
+namespace jm.core
+
+priv fn signed(subject: str, issued: i64, refresh: str) -> Credentials {
+    Credentials {
+        access_token: "access"
+        refresh_token: refresh.clone()
+        id_token: make_jwt("{\"sub\":\"$subject\",\"iat\":$issued}")
+    }
+}
+
+priv fn holding(move account: Account, held: Credentials) -> Account {
+    account.credentials = .Some(held.clone())
+    account
+}
+
+priv fn tokens_of(r: Roster, account_id: str) -> Option<Credentials> {
+    for a in r.accounts {
+        if a.account.id == account_id {
+            return a.account.credentials.clone()
+        }
+    }
+    .None
+}
+
+priv fn play_error(result: Result<Handoff, PlayError>) -> str {
+    match result {
+        .Ok(_) => ""
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn with_trio() -> Roster {
+    let r = Roster.new()
+    r.add_account(person("user-1", "Player", "session-1", [plain("c1", "Main"), plain("c2", "Alt"), plain("c3", "Third")]))
+    r
+}
+
+priv fn playable(r: Roster, idx: u64) -> Vec<Seat> {
+    r.seats(r.account_view(idx, utc_now()).playable)
+}
+
+priv fn drive(mut b: Batch, mut r: Roster, missing: Vec<str>) -> i32 {
+    let waited: i32 = 0
+    loop {
+        match b.next(mut r) {
+            .Wait { seconds } => {
+                waited += seconds
+            }
+            .Start { seat } => {
+                let program = if missing.contains(seat.name) { "Missing" } else { "Test" }
+                let refused: Option<str> = try {
+                    let _ = r.may_start(seat, program, program == "Test")?
+                    .None
+                } catch {
+                    PlayError { message } => .Some(message)
+                }
+                if refused is .Some(text) {
+                    b.failed(program, text)
+                } else {
+                    b.started(mut r, program, NOW)
+                }
+            }
+            .Done => return waited
+        }
+    }
+}
+
+priv fn started_names(b: Batch) -> str {
+    let out: Vec<str> = []
+    for o in b.outcomes {
+        out.push(o.name.clone())
+    }
+    std.text.join(out, ",")
+}
+
+priv fn error_at(b: Batch, idx: u64) -> str {
+    b.outcomes[idx].error.clone() ?? ""
+}
+
+priv fn result_of(id: str, name: str, error: Option<str>) -> Outcome {
+    Outcome { account_id: "user-1", character_id: id.clone(), name: name.clone(), program: "RuneLite", error: error.clone() }
+}
+
+test "handing over passes the tokens on" {
+    let tokens = signed("user-1", 100, "refresh")
+    let r = Roster.new()
+    r.add_account(holding(player(), tokens))
+    let handoff = r.begin_handover("user-1", "Player", .None, false)?
+    assert(handoff.credentials == tokens)
+    assert(handoff.session_id == "session-1")
+    assert(!r.finish_handover(handoff))
+    assert(tokens_of(r, "user-1") is .None)
+    assert(saved(r)[0].credentials is .None)
+}
+
+test "handing over without tokens is refused" {
+    let r = with_player()
+    let refused = try r.begin_handover("user-1", "Player", .None, false)
+    assert(play_error(refused) == "Sign in to Player again to open it in the Jagex Launcher.")
+}
+
+test "a failed hand over keeps the tokens" {
+    let tokens = signed("user-1", 100, "refresh")
+    let r = Roster.new()
+    r.add_account(holding(player(), tokens))
+    let handoff = r.begin_handover("user-1", "Player", .None, false)?
+    assert(r.undo_handover(handoff))
+    assert(tokens_of(r, "user-1") == .Some(tokens.clone()))
+    assert(saved(r)[0].credentials == .Some(tokens))
+}
+
+test "the launcher's tokens go back to their account first" {
+    let rotated = signed("user-1", 200, "rotated")
+    let r = with_player()
+    r.add_account(holding(other(), signed("user-2", 100, "refresh")))
+    let handoff = r.begin_handover("user-2", "Other", .Some(rotated.clone()), false)?
+    assert(r.finish_handover(handoff))
+    assert(tokens_of(r, "user-1") == .Some(rotated))
+    assert(handoff.credentials.subject()? == .Some("user-2"))
+}
+
+test "a fresh sign-in is not replaced by older launcher tokens" {
+    let fresh = signed("user-1", 300, "fresh")
+    let r = Roster.new()
+    r.add_account(holding(player(), fresh))
+    let handoff = r.begin_handover("user-1", "Player", .Some(signed("user-1", 100, "revoked")), false)?
+    assert(handoff.credentials == fresh)
+}
+
+test "an unknown launcher account is only replaced when allowed" {
+    let stranger = signed("user-9", 100, "refresh")
+    let mine = signed("user-1", 100, "refresh")
+    let r = Roster.new()
+    r.add_account(holding(player(), mine))
+    let refused = try r.begin_handover("user-1", "Player", .Some(stranger.clone()), false)
+    assert(play_error(refused) == "The Jagex Launcher was signed in to another account in the meantime. Try again.")
+    assert(tokens_of(r, "user-1") == .Some(mine.clone()))
+    let handoff = r.begin_handover("user-1", "Player", .Some(stranger.clone()), true)?
+    assert(handoff.credentials == mine)
+}
+
+test "older tokens give way to the launcher's newer ones" {
+    let renewed = signed("user-1", 200, "renewed")
+    let r = Roster.new()
+    r.add_account(holding(player(), signed("user-1", 100, "old")))
+    r.add_account(holding(other(), signed("user-2", 100, "refresh")))
+    let handoff = r.begin_handover("user-2", "Other", .Some(renewed.clone()), false)?
+    let _ = r.finish_handover(handoff)
+    assert(tokens_of(r, "user-1") == .Some(renewed))
+}
+
+test "a tie keeps the launcher's copy" {
+    let r = Roster.new()
+    r.add_account(holding(player(), signed("user-1", 100, "used")))
+    r.add_account(holding(other(), signed("user-2", 100, "refresh")))
+    let handoff = r.begin_handover("user-2", "Other", .Some(signed("user-1", 100, "rotated")), false)?
+    let _ = r.finish_handover(handoff)
+    let .Some(kept) = tokens_of(r, "user-1") else {
+        assert(false)
+        return
+    }
+    assert(kept.refresh_token == "rotated")
+}
+
+test "a failed hand over leaves the launcher's tokens with the launcher" {
+    let held = signed("user-1", 100, "refresh")
+    let mine = signed("user-2", 100, "refresh")
+    let r = with_player()
+    r.add_account(holding(other(), mine))
+    let across = r.begin_handover("user-2", "Other", .Some(held.clone()), false)?
+    let _ = r.undo_handover(across)
+    let back = r.begin_handover("user-1", "Player", .Some(held.clone()), false)?
+    assert(back.credentials == held)
+    let _ = r.undo_handover(back)
+    assert(tokens_of(r, "user-1") is .None)
+    assert(tokens_of(r, "user-2") == .Some(mine))
+}
+
+test "handing over a removed account is refused" {
+    let r = Roster.new()
+    r.add_account(holding(player(), signed("user-1", 100, "refresh")))
+    r.remove_account("user-1")
+    let refused = try r.begin_handover("user-1", "Player", .None, false)
+    assert(play_error(refused) == "Player is no longer in JagexManager.")
+}
+
+test "check says whether an account can be handed over" {
+    let ready = Roster.new()
+    ready.add_account(holding(player(), signed("user-1", 100, "refresh")))
+    assert(ready.check("user-1", .None) == .Ready)
+    assert(ready.check("user-1", .Some(signed("user-1", 50, "refresh"))) == .Ready)
+    assert(ready.check("user-1", .Some(signed("user-9", 100, "refresh"))) == .Stranger)
+
+    let bare = with_both()
+    assert(bare.check("user-1", .Some(signed("user-1", 100, "refresh"))) == .Ready)
+    assert(bare.check("user-1", .None) == .SignIn)
+    assert(bare.check("user-1", .Some(signed("user-2", 100, "refresh"))) == .SignIn)
+    assert(bare.check("user-1", .Some(signed("user-9", 100, "refresh"))) == .SignIn)
+}
+
+test "signing the launcher out keeps its tokens" {
+    let held = signed("user-1", 100, "refresh")
+    let r = with_player()
+    assert(r.adopt(held))
+    assert(tokens_of(r, "user-1") == .Some(held))
+}
+
+test "signing the launcher out of an unknown account keeps nothing" {
+    let r = with_player()
+    assert(!r.adopt(signed("user-9", 100, "refresh")))
+    assert(saved(r)[0].credentials is .None)
+}
+
+test "summary says how many started" {
+    let main = result_of("c1", "Main", .None)
+    let alt = result_of("c2", "Alt", .None)
+    assert(Outcome.summary([main.clone()], "on Player") == "Started Main in RuneLite.")
+    assert(Outcome.summary([main.clone(), alt.clone()], "on Player") == "Started 2 characters on Player.")
+    assert(Outcome.summary([main, result_of("c2", "Alt", .Some("Gone."))], "on Player") == "Started 1 of 2 characters on Player. Alt: Gone.")
+    assert(Outcome.summary([result_of("c1", "Main", .Some("Gone.")), result_of("c2", "Alt", .Some("Gone."))], "on Player") == "Gone.")
+    assert(Outcome.summary([result_of("c1", "Main", .Some("One.")), result_of("c2", "Alt", .Some("Two."))], "in Bossing") == "No characters in Bossing started. Main: One.")
+}
+
+test "play refuses a client that is not installed" {
+    let r = with_player()
+    let .Some(seat) = r.seat("user-1", "c1") else {
+        assert(false)
+        return
+    }
+    let refused = try r.may_start(seat, "RuneScape 3", false)
+    let .Err(e) = refused else {
+        assert(false)
+        return
+    }
+    assert(e.message == "RuneScape 3 was not found. Choose another client.")
+    assert(!row(r, "c1").running)
+}
+
+test "playing a running character starts nothing" {
+    let r = with_player()
+    let .Some(seat) = r.seat("user-1", "c1") else {
+        assert(false)
+        return
+    }
+    assert(r.may_start(seat, "Test", true)?)
+    r.attach("c1", NOW)
+    assert(row(r, "c1").running)
+    assert(!r.may_start(seat, "Test", false)?)
+}
+
+test "play works offline and refuses an expired session" {
+    let r = with_player()
+    let .Some(seat) = r.seat("user-1", "c1") else {
+        assert(false)
+        return
+    }
+    let offline = r.apply_refresh("user-1", "session-1", .Err(JagexError { message: "down", status: 502 }))
+    assert(!offline.reached)
+    assert(r.may_start(seat, "Test", true)?)
+    let _ = r.apply_refresh("user-1", "session-1", .Err(JagexError { message: "no", status: 401 }))
+    let .Err(e) = try r.may_start(seat, "Test", true) else {
+        assert(false)
+        return
+    }
+    assert(e.message == "Jagex ended the session for Player. Sign in again to play.")
+}
+
+test "play refuses a character or account that is gone" {
+    let r = with_player()
+    let .Some(seat) = r.seat("user-1", "c1") else {
+        assert(false)
+        return
+    }
+    let _ = swap_characters(mut r, [plain("c2", "Alt")])
+    let .Err(gone) = try r.may_start(seat, "Test", true) else {
+        assert(false)
+        return
+    }
+    assert(gone.message == "Main is no longer on this account.")
+    r.remove_account("user-1")
+    let .Err(removed) = try r.may_start(seat, "Test", true) else {
+        assert(false)
+        return
+    }
+    assert(removed.message == "Player is no longer in JagexManager.")
+}
+
+test "play all starts every shown character" {
+    let r = with_trio()
+    r.set_hidden("user-1", "c3", true)
+    let b = r.start_batch(playable(r, 0), 0)
+    assert(!row(r, "c1").ready)
+    assert(b.owners() == ["user-1"])
+    assert(drive(mut b, mut r, []) == 0)
+    assert(started_names(b) == "Main,Alt")
+    assert(b.outcomes[0].error is .None && b.outcomes[1].error is .None)
+    assert(row(r, "c1").running && row(r, "c2").running && !row(r, "c3").running)
+    assert(row(r, "c1").ready && row(r, "c2").ready && row(r, "c3").ready)
+    assert(playable(r, 0).is_empty())
+}
+
+test "play all reports each character that could not start" {
+    let r = with_player()
+    let b = r.start_batch(playable(r, 0), 5)
+    assert(drive(mut b, mut r, ["Main"]) == 0)
+    assert(error_at(b, 0) == "Missing was not found. Choose another client.")
+    assert(b.outcomes[1].error is .None)
+    assert(row(r, "c2").running)
+}
+
+test "play all starts nothing for an expired session" {
+    let r = with_player()
+    let b = r.start_batch(playable(r, 0), 0)
+    let _ = r.apply_refresh("user-1", "session-1", .Err(JagexError { message: "no", status: 401 }))
+    let _ = drive(mut b, mut r, [])
+    assert(b.outcomes.len() == 2)
+    assert(error_at(b, 0).contains("ended the session") && error_at(b, 1).contains("ended the session"))
+    assert(!row(r, "c1").running && !row(r, "c2").running)
+    assert(row(r, "c1").ready && row(r, "c2").ready)
+}
+
+test "play all waits between clients" {
+    let r = with_trio()
+    let b = r.start_batch(playable(r, 0), 3)
+    assert(drive(mut b, mut r, []) == 6)
+    assert(b.outcomes.len() == 3)
+}
+
+test "play all across accounts names each once" {
+    let r = with_both()
+    let b = r.start_batch(r.seats([("user-1", "c1"), ("user-2", "c3"), ("user-1", "c2")]), 0)
+    assert(b.owners() == ["user-1", "user-2"])
+    let _ = drive(mut b, mut r, [])
+    assert(b.outcomes.len() == 3)
+}
+
+test "play all reports what changed during the wait" {
+    for change in ["removed", "expired", "dropped"] {
+        let r = with_player()
+        let b = r.start_batch(playable(r, 0), 5)
+        assert(b.next(mut r) is .Start { .. })
+        b.started(mut r, "Test", NOW)
+        assert(b.next(mut r) is .Wait { .. })
+        let expected: str = if change == "removed" {
+            r.remove_account("user-1")
+            "no longer in JagexManager"
+        } else if change == "expired" {
+            r.accounts[0].expired = true
+            "ended the session"
+        } else {
+            let _ = swap_characters(mut r, [plain("c1", "Main")])
+            "no longer on this account"
+        }
+        assert(b.next(mut r) is .Done)
+        assert(error_at(b, 1).contains(expected))
+        assert(!r.running.contains("c2"))
+        assert(r.busy.is_empty())
+    }
+}
+
+test "play all reports a removed account without waiting" {
+    let r = with_trio()
+    r.add_account(person("user-2", "Other", "session-2", [plain("c9", "Ninth")]))
+    let waiting = r.seats([("user-1", "c1"), ("user-2", "c9"), ("user-1", "c2")])
+    r.remove_account("user-2")
+    let b = r.start_batch(waiting, 4)
+    assert(drive(mut b, mut r, []) == 4)
+    assert(error_at(b, 1) == "Other is no longer in JagexManager.")
+    assert(b.outcomes[2].error is .None)
+}
+
+test "play all leaves out characters already running" {
+    let r = with_player()
+    r.attach("c1", NOW)
+    let b = r.start_batch(r.seats([("user-1", "c1"), ("user-1", "c2")]), 0)
+    let _ = drive(mut b, mut r, [])
+    assert(started_names(b) == "Alt")
+}
+
+test "playing remembers when each character was played" {
+    let r = with_player()
+    let b = r.start_batch(r.seats([("user-1", "c2")]), 0)
+    let _ = drive(mut b, mut r, [])
+    assert(stored(r, "c2").played_unix == .Some(NOW))
+    assert(row(r, "c2").detail == .Some("Played today"))
+    assert(!saved(r)[0].preferences.contains("c1"))
+}
+
+test "forget stops tracking" {
+    let r = with_player()
+    r.attach("c1", NOW)
+    r.detach_all()
+    assert(!row(r, "c1").running)
+}
+
+test "closing a client records how long it ran" {
+    let r = with_player()
+    r.attach("c1", NOW)
+    r.close_rows([("user-1", "c1")], NOW + 90, Zone.fixed(0))
+    assert(!row(r, "c1").running)
+    assert(stored(r, "c1").playtime == [PlayDay { year: 2027, month: 1, day: 15, seconds: 90 }])
+}
+
+test "a saved window is put back twice at most and then remembered" {
+    let home = Placement { normal: Area { left: 1, top: 2, width: 800, height: 600 }, maximised: false }
+    let away = Placement { normal: Area { left: 50, top: 60, width: 640, height: 480 }, maximised: false }
+    let r = with_player()
+    r.set_placement("user-1", "c1", .Some(home))
+    r.attach("c1", NOW)
+    assert(r.watch("user-1", "c1", .None) is .None)
+    assert(r.watch("user-1", "c1", .Some(away)) == .Some(home))
+    r.placed("c1", true, away)
+    assert(r.watch("user-1", "c1", .Some(away)) == .Some(home))
+    r.placed("c1", true, away)
+    assert(r.watch("user-1", "c1", .Some(away)) is .None)
+    r.close_rows([("user-1", "c1")], NOW + 60, Zone.fixed(0))
+    assert(stored(r, "c1").placement == .Some(away))
+}
+
+test "levels reach every character with the name" {
+    let r = with_player()
+    let found = Levels { total: 1500, combat: .None }
+    assert(r.level_names() == ["Main", "Alt"])
+    for name in r.level_names() {
+        r.set_levels(name, .Some(found))
+    }
+    assert(row(r, "c1").levels == .Some(found) && row(r, "c2").levels == .Some(found))
+    r.forget_levels()
+    assert(row(r, "c1").levels is .None && row(r, "c2").levels is .None)
+}
+
+test "one failed lookup does not stop the rest" {
+    let r = Roster.new()
+    r.add_account(person("user-1", "Player", "session-1", [plain("c0", "Broken"), plain("c1", "Main")]))
+    let web = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.err(.Get, .Target { target: "/m=hiscore_oldschool/index_lite.json?player=Broken" }, .Transport { detail: "down" }))
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/m=hiscore_oldschool/index_lite.json" }, 200, "{\"skills\":[{\"name\":\"Overall\",\"rank\":9,\"level\":1500}]}"))
+    provide { http.Client.Stub(move web) } {
+        for name in r.level_names() {
+            let found: Option<Levels> = hiscores_find(name) catch { HiscoresError { .. } => continue }
+            r.set_levels(name, found)
+        }
+    }
+    assert(row(r, "c0").levels is .None)
+    assert(row(r, "c1").levels == .Some(Levels { total: 1500, combat: .None }))
+}

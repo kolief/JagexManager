@@ -1,0 +1,141 @@
+namespace jm.win32
+
+pub struct Client {
+    priv handle: u64
+}
+
+pub fn Client.start(
+    path: str,
+    arguments: str,
+    session_id: str,
+    character: jm.core.Character
+) -> Client needs { Win32Sys } fails { Win32Error } {
+    let step: i32 = 0
+    let error: u32 = 0
+    let h = Win32Sys.client_start(
+        std.bytes.of_str(path),
+        std.bytes.of_str(arguments),
+        std.bytes.of_str(session_id),
+        std.bytes.of_str(character.id),
+        std.bytes.of_str(character.name),
+        mut step,
+        mut error
+    )
+    if h == 0 {
+        if step == 1 {
+            fail Win32Error { message: "The game client was not found." }
+        }
+        fail Win32Error { message: if step == 2 { start_error(path, error) } else { error_text(error) } }
+    }
+    Client { handle: h }
+}
+
+pub fn client_variables(session_id: str, character: jm.core.Character) -> Vec<(str, str)> {
+    [
+        ("JX_SESSION_ID", session_id.clone()),
+        ("JX_CHARACTER_ID", character.id.clone()),
+        ("JX_DISPLAY_NAME", character.name.clone()),
+    ]
+}
+
+pub fn Client.running(c: Client) -> bool needs { Win32Sys } {
+    if c.handle == 0 {
+        return false
+    }
+    Win32Sys.client_running(c.handle) != 0
+}
+
+pub fn Client.watch_and_crashed(c: Client) -> bool needs { Win32Sys } {
+    if c.handle == 0 {
+        return false
+    }
+    Win32Sys.client_watch_and_crashed(c.handle) != 0
+}
+
+pub fn Client.stop(c: Client) needs { Win32Sys } fails { Win32Error } {
+    if c.handle == 0 {
+        return
+    }
+    if Win32Sys.client_stop(c.handle) == 0 {
+        fail Win32Error { message: "Could not terminate the game client." }
+    }
+}
+
+pub fn Client.close(move c: Client) needs { Win32Sys } {
+    if c.handle != 0 {
+        Win32Sys.client_close(c.handle)
+    }
+}
+
+pub fn Client.has_window(c: Client) -> bool needs { Win32Sys } {
+    if c.handle == 0 {
+        return false
+    }
+    Win32Sys.client_has_window(c.handle) != 0
+}
+
+pub fn Client.active(c: Client) -> bool needs { Win32Sys } {
+    if c.handle == 0 {
+        return false
+    }
+    Win32Sys.client_active(c.handle) != 0
+}
+
+pub fn Client.focus(c: Client) -> bool needs { Win32Sys } {
+    if c.handle == 0 {
+        return false
+    }
+    Win32Sys.client_focus(c.handle) != 0
+}
+
+pub fn Client.locate(c: Client) -> Option<jm.core.Placement> needs { Win32Sys } {
+    if c.handle == 0 {
+        return .None
+    }
+    let left: i32 = 0
+    let top: i32 = 0
+    let width: i32 = 0
+    let height: i32 = 0
+    let maximised: i32 = 0
+    if Win32Sys.client_locate(c.handle, mut left, mut top, mut width, mut height, mut maximised) == 0 {
+        return .None
+    }
+    .Some(jm.core.Placement {
+        normal: jm.core.Area {
+            left: left
+            top: top
+            width: width
+            height: height
+        }
+        maximised: maximised != 0
+    })
+}
+
+pub fn Client.place(c: Client, placement: jm.core.Placement) -> bool needs { Win32Sys } {
+    if c.handle == 0 {
+        return false
+    }
+    let max_flag: i32 = if placement.maximised { 1 } else { 0 }
+    Win32Sys.client_place(
+        c.handle,
+        placement.normal.left,
+        placement.normal.top,
+        placement.normal.width,
+        placement.normal.height,
+        max_flag
+    ) != 0
+}
+
+pub fn Client.normalise(c: Client) -> bool needs { Win32Sys } {
+    if c.handle == 0 {
+        return false
+    }
+    Win32Sys.client_normalise(c.handle) != 0
+}
+
+pub fn Client.move_to(c: Client, area: jm.core.Area) -> bool needs { Win32Sys } {
+    if c.handle == 0 {
+        return false
+    }
+    Win32Sys.client_move(c.handle, area.left, area.top, area.width, area.height) != 0
+}

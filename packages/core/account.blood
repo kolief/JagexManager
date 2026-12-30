@@ -1,0 +1,707 @@
+namespace jm.core
+
+pub const NICKNAME_LIMIT: u64 = 32
+pub const OPTIONS_LIMIT: u64 = 1000
+pub const GROUP_LIMIT: u64 = 32
+pub const NOTE_LIMIT: u64 = 200
+
+pub fn clean_str(s: str) -> Option<str> {
+    let trimmed: str = trim_text(s)
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(trimmed)
+    }
+}
+
+pub fn clean_opt(s: Option<str>) -> Option<str> {
+    match s {
+        .Some(v) => clean_str(v)
+        .None => .None
+    }
+}
+
+priv fn opt_len(s: Option<str>) -> u64 {
+    match s {
+        .Some(v) => text_len(v)
+        .None => 0
+    }
+}
+
+pub fn Preference.fits(p: Preference) -> bool {
+    if opt_len(p.nickname) > NICKNAME_LIMIT {
+        return false
+    }
+    if opt_len(p.options) > OPTIONS_LIMIT {
+        return false
+    }
+    if opt_len(p.note) > NOTE_LIMIT {
+        return false
+    }
+    let i: u64 = 0
+    while i < p.groups.len() {
+        if text_len(p.groups[i]) > GROUP_LIMIT {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn tidy_groups(groups: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < groups.len() {
+        if clean_str(groups[i]) is .Some(g) {
+            let exists: bool = false
+            let j: u64 = 0
+            while j < out.len() {
+                if same_text(out[j], g) {
+                    exists = true
+                    break
+                }
+                j += 1
+            }
+            if !exists {
+                out.push(move g)
+            }
+        }
+        i += 1
+    }
+    out.sort_by { a, b => order_text(a, b) }
+    out
+}
+
+priv fn tidy_playtime(days: Vec<PlayDay>) -> Vec<PlayDay> {
+    let out: Vec<PlayDay> = []
+    let i: u64 = 0
+    while i < days.len() {
+        if days[i].seconds > 0 {
+            out.push(days[i])
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn Preference.tidy(p: Preference) -> Preference {
+    let valid_placement: Option<Placement> = match p.placement {
+        .Some(pl) => if pl.normal.width > 0 && pl.normal.height > 0 { .Some(pl) } else { .None }
+        .None => .None
+    }
+    Preference {
+        choice: clean_opt(p.choice)
+        nickname: clean_opt(p.nickname)
+        options: clean_opt(p.options)
+        hidden: p.hidden
+        played_unix: p.played_unix
+        groups: tidy_groups(p.groups)
+        note: clean_opt(p.note)
+        placement: valid_placement
+        playtime: tidy_playtime(p.playtime)
+        played_ticks: p.played_ticks
+    }
+}
+
+pub fn Preference.is_none(p: Preference) -> bool {
+    p == Preference.empty()
+}
+
+priv fn acc_is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+priv fn acc_days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        1 => 31
+        2 => if acc_is_leap_year(year) { 29 } else { 28 }
+        3 => 31
+        4 => 30
+        5 => 31
+        6 => 30
+        7 => 31
+        8 => 31
+        9 => 30
+        10 => 31
+        11 => 30
+        12 => 31
+        _ => 0
+    }
+}
+
+priv fn acc_push_2d(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48 + (v / 10) % 10).to_u8())
+    out.push_byte((48 + (v % 10)).to_u8())
+}
+
+priv fn acc_push_4d(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48 + (v / 1000) % 10).to_u8())
+    out.push_byte((48 + (v / 100) % 10).to_u8())
+    out.push_byte((48 + (v / 10) % 10).to_u8())
+    out.push_byte((48 + (v % 10)).to_u8())
+}
+
+pub fn format_iso_date(year: i32, month: u8, day: u8) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10)
+    let y: u64 = if year < 0 { 0 } else { year.to_u64() }
+    acc_push_4d(mut out, y)
+    out.push_byte('-')
+    acc_push_2d(mut out, month.to_u64())
+    out.push_byte('-')
+    acc_push_2d(mut out, day.to_u64())
+    out.to_str() catch { std.Malformed { .. } => "0000-00-00" }
+}
+
+priv fn acc_parse_digits(s: str, start: u64, count: u64) -> Option<u64> {
+    if start + count > s.len() {
+        return .None
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let b: u8 = s.byte(start + i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    .Some(acc)
+}
+
+pub fn parse_iso_date(s: str) -> Option<(i32, u8, u8)> {
+    if s.len() != 10 {
+        return .None
+    }
+    if s.byte(4) != '-' || s.byte(7) != '-' {
+        return .None
+    }
+    let .Some(y) = acc_parse_digits(s, 0, 4) else { return .None }
+    let .Some(m) = acc_parse_digits(s, 5, 2) else { return .None }
+    let .Some(d) = acc_parse_digits(s, 8, 2) else { return .None }
+    if m < 1 || m > 12 {
+        return .None
+    }
+    let year: i32 = y.to_i32()
+    let month: u8 = m.to_u8()
+    let dim: u8 = acc_days_in_month(year, month)
+    if d < 1 || d > dim.to_u64() {
+        return .None
+    }
+    .Some((year, month, d.to_u8()))
+}
+
+priv fn acc_civil_from_days(z_in: i64) -> (i32, u8, u8) {
+    let z: i64 = z_in + 719468
+    let era: i64 = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y: i64 = yoe + era * 400
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1
+    let m: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year: i64 = if m <= 2 { y + 1 } else { y }
+    (year.to_i32(), m.to_u8(), d.to_u8())
+}
+
+priv fn acc_days_from_civil(y_in: i32, m_in: u8, d_in: u8) -> i64 {
+    let y: i64 = y_in.to_i64() - (if m_in <= 2 { 1 } else { 0 })
+    let era: i64 = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe: i64 = y - era * 400
+    let m: i64 = m_in.to_i64()
+    let d: i64 = d_in.to_i64()
+    let doy: i64 = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+pub fn format_moment(unix_secs: i64, ticks: i64) -> str {
+    let rem: i64 = unix_secs % 86400
+    let days: i64 = unix_secs / 86400
+    if rem < 0 {
+        rem += 86400
+        days -= 1
+    }
+    let (year, month, day): (i32, u8, u8) = acc_civil_from_days(days)
+    let sec_u: u64 = rem.to_u64()
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(33)
+    out.push_str(format_iso_date(year, month, day))
+    out.push_byte('T')
+    acc_push_2d(mut out, sec_u / 3600)
+    out.push_byte(':')
+    acc_push_2d(mut out, (sec_u % 3600) / 60)
+    out.push_byte(':')
+    acc_push_2d(mut out, sec_u % 60)
+    if ticks > 0 {
+        out.push_byte('.')
+        let rest: i64 = ticks
+        let place: i64 = 1000000
+        while rest > 0 && place > 0 {
+            out.push_byte((48 + rest / place).to_u8())
+            rest = rest % place
+            place = place / 10
+        }
+    }
+    out.push_str("+00:00")
+    out.to_str() catch { std.Malformed { .. } => "1970-01-01T00:00:00+00:00" }
+}
+
+pub fn parse_moment(s: str, loose: bool) -> Option<(i64, i64)> {
+    let text: str = if loose { trim_text(s) } else { s.clone() }
+    let n: u64 = text.len()
+    if n < 10 || !text.is_char_boundary(10) {
+        return .None
+    }
+    let .Some((year, month, day)) = parse_iso_date(text[0..10].clone()) else {
+        return .None
+    }
+    if year < 1 {
+        return .None
+    }
+    let midnight: i64 = acc_days_from_civil(year, month, day) * 86400
+    if n == 10 {
+        return .Some((midnight, 0))
+    }
+    let sep: u8 = text.byte(10)
+    if sep != 'T' && !(loose && (sep == 't' || sep == ' ')) {
+        return .None
+    }
+    let .Some(hour) = acc_parse_digits(text, 11, 2) else { return .None }
+    if n < 16 || text.byte(13) != ':' {
+        return .None
+    }
+    let .Some(minute) = acc_parse_digits(text, 14, 2) else { return .None }
+    let second: u64 = 0
+    let ticks: i64 = 0
+    let pos: u64 = 16
+    if pos < n && text.byte(pos) == ':' {
+        let .Some(sec) = acc_parse_digits(text, 17, 2) else { return .None }
+        second = sec
+        pos = 19
+        if pos < n && text.byte(pos) == '.' {
+            pos += 1
+            let place: i64 = 1000000
+            let digits: u64 = 0
+            while pos < n && text.byte(pos) >= '0' && text.byte(pos) <= '9' {
+                ticks += (text.byte(pos) - '0').to_i64() * place
+                place = place / 10
+                pos += 1
+                digits += 1
+            }
+            if digits == 0 || digits > 16 {
+                return .None
+            }
+        }
+    }
+    if hour > 23 || minute > 59 || second > 59 {
+        return .None
+    }
+    let .Some(offset) = parse_offset(text, pos, loose) else { return .None }
+    .Some((midnight + (hour * 3600 + minute * 60 + second).to_i64() - offset, ticks))
+}
+
+priv fn parse_offset(text: str, from: u64, loose: bool) -> Option<i64> {
+    let n: u64 = text.len()
+    let pos: u64 = from
+    if loose {
+        while pos < n && text.byte(pos) == ' ' {
+            pos += 1
+        }
+    }
+    if pos >= n {
+        return .Some(0)
+    }
+    let tz: u8 = text.byte(pos)
+    if tz == 'Z' || (loose && tz == 'z') {
+        return if pos + 1 == n { .Some(0) } else { .None }
+    }
+    if tz != '+' && tz != '-' {
+        return .None
+    }
+    let .Some(hours) = acc_parse_digits(text, pos + 1, 2) else { return .None }
+    pos += 3
+    let minutes: u64 = 0
+    if pos < n {
+        if text.byte(pos) == ':' {
+            pos += 1
+        } else if !loose {
+            return .None
+        }
+        let .Some(om) = acc_parse_digits(text, pos, 2) else { return .None }
+        minutes = om
+        pos += 2
+    }
+    if pos != n || minutes > 59 || hours * 60 + minutes > 840 {
+        return .None
+    }
+    let seconds: i64 = (hours * 3600 + minutes * 60).to_i64()
+    .Some(if tz == '-' { -seconds } else { seconds })
+}
+
+priv fn push_moment(mut out: std.bytes.Bytes, unix_secs: i64, ticks: i64) {
+    out.push_byte(34)
+    out.push_str(format_moment(unix_secs, ticks))
+    out.push_byte(34)
+}
+
+priv fn push_json_membership(mut out: std.bytes.Bytes, m: Membership) {
+    out.push_str("{\"Ends\":")
+    match m.ends_unix {
+        .Some(ts) => push_moment(mut out, ts, m.ends_ticks)
+        .None => out.push_str("null")
+    }
+    out.push_str(",\"Renews\":")
+    push_flag(mut out, m.renews)
+    out.push_byte('}')
+}
+
+priv fn push_json_character(mut out: std.bytes.Bytes, c: Character) {
+    out.push_str("{\"accountId\":")
+    push_text(mut out, c.id)
+    out.push_str(",\"displayName\":")
+    push_text(mut out, c.name)
+    out.push_str(",\"Membership\":")
+    match c.membership {
+        .Some(m) => push_json_membership(mut out, m)
+        .None => out.push_str("null")
+    }
+    out.push_byte('}')
+}
+
+priv fn push_json_placement(mut out: std.bytes.Bytes, pl: Placement) {
+    out.push_str("{\"Normal\":{\"Left\":")
+    out.push_i64(pl.normal.left.to_i64())
+    out.push_str(",\"Top\":")
+    out.push_i64(pl.normal.top.to_i64())
+    out.push_str(",\"Width\":")
+    out.push_i64(pl.normal.width.to_i64())
+    out.push_str(",\"Height\":")
+    out.push_i64(pl.normal.height.to_i64())
+    out.push_str("},\"Maximised\":")
+    push_flag(mut out, pl.maximised)
+    out.push_byte('}')
+}
+
+priv fn push_json_preference(mut out: std.bytes.Bytes, p: Preference) {
+    out.push_str("{\"Choice\":")
+    push_opt_text(mut out, p.choice)
+    out.push_str(",\"Nickname\":")
+    push_opt_text(mut out, p.nickname)
+    out.push_str(",\"Options\":")
+    push_opt_text(mut out, p.options)
+    out.push_str(",\"Hidden\":")
+    push_flag(mut out, p.hidden)
+    out.push_str(",\"Played\":")
+    match p.played_unix {
+        .Some(ts) => push_moment(mut out, ts, p.played_ticks)
+        .None => out.push_str("null")
+    }
+    out.push_str(",\"Groups\":[")
+    let i: u64 = 0
+    while i < p.groups.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        push_text(mut out, p.groups[i])
+        i += 1
+    }
+    out.push_str("],\"Note\":")
+    push_opt_text(mut out, p.note)
+    out.push_str(",\"Placement\":")
+    match p.placement {
+        .Some(pl) => push_json_placement(mut out, pl)
+        .None => out.push_str("null")
+    }
+    out.push_str(",\"Playtime\":[")
+    let j: u64 = 0
+    while j < p.playtime.len() {
+        if j > 0 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"Date\":")
+        push_text(mut out, format_iso_date(p.playtime[j].year, p.playtime[j].month, p.playtime[j].day))
+        out.push_str(",\"Seconds\":")
+        out.push_i64(p.playtime[j].seconds.to_i64())
+        out.push_byte('}')
+        j += 1
+    }
+    out.push_str("]}")
+}
+
+priv fn push_json_credentials(mut out: std.bytes.Bytes, creds: Credentials) {
+    out.push_str("{\"AccessToken\":")
+    push_text(mut out, creds.access_token)
+    out.push_str(",\"RefreshToken\":")
+    push_text(mut out, creds.refresh_token)
+    out.push_str(",\"IdToken\":")
+    push_text(mut out, creds.id_token)
+    out.push_byte('}')
+}
+
+priv fn push_json_account(mut out: std.bytes.Bytes, acc: Account) {
+    out.push_str("{\"Id\":")
+    push_text(mut out, acc.id)
+    out.push_str(",\"Name\":")
+    push_text(mut out, acc.name)
+    out.push_str(",\"SessionId\":")
+    push_text(mut out, acc.session_id)
+    out.push_str(",\"Characters\":[")
+    let i: u64 = 0
+    while i < acc.characters.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        push_json_character(mut out, acc.characters[i])
+        i += 1
+    }
+    out.push_str("],\"Preferences\":{")
+    let keys: [str] = acc.preferences.keys_view()
+    let k: u64 = 0
+    while k < keys.len() {
+        if k > 0 {
+            out.push_byte(',')
+        }
+        let key: str = keys[k].clone()
+        push_text(mut out, key)
+        out.push_byte(':')
+        if acc.preferences.lookup(key) is .Some(pref) {
+            push_json_preference(mut out, pref)
+        } else {
+            out.push_str("null")
+        }
+        k += 1
+    }
+    out.push_str("},\"Credentials\":")
+    match acc.credentials {
+        .Some(creds) => push_json_credentials(mut out, creds)
+        .None => out.push_str("null")
+    }
+    out.push_byte('}')
+}
+
+pub fn accounts_to_json(accounts: Vec<Account>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let i: u64 = 0
+    while i < accounts.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        push_json_account(mut out, accounts[i])
+        i += 1
+    }
+    out.push_byte(']')
+    out.to_str() catch { std.Malformed { .. } => "[]" }
+}
+
+priv fn vault_damaged() -> BackupError {
+    BackupError { message: "The saved accounts could not be read." }
+}
+
+priv fn read_moment(c: std.json.Cursor, name: str) -> Option<(i64, i64)> fails { Unfit } {
+    let .Some(text) = need_text(c, name)? else { return .None }
+    let .Some(moment) = parse_moment(text, false) else { fail Unfit {} }
+    .Some(moment)
+}
+
+priv fn read_membership(c: std.json.Cursor) -> Membership fails { Unfit } {
+    let renews: bool = need_flag(c, "Renews")?
+    match read_moment(c, "Ends")? {
+        .Some((secs, ticks)) => Membership { ends_unix: .Some(secs), renews: renews, ends_ticks: ticks }
+        .None => Membership { ends_unix: .None, renews: renews }
+    }
+}
+
+priv fn read_character(c: std.json.Cursor) -> Character fails { Unfit } {
+    if !json_object(c) {
+        fail Unfit {}
+    }
+    let .Some(id) = need_text(c, "accountId")? else { fail Unfit {} }
+    let .Some(name) = need_text(c, "displayName")? else { fail Unfit {} }
+    let membership: Option<Membership> = match opt_object(c, "Membership")? {
+        .Some(value) => .Some(read_membership(value)?)
+        .None => .None
+    }
+    Character { id: id, name: name, membership: membership }
+}
+
+priv fn read_placement(c: std.json.Cursor) -> Placement fails { Unfit } {
+    let area: Area = match json_field(c, "Normal") {
+        .Some(value) => {
+            if !json_object(value) {
+                fail Unfit {}
+            }
+            Area {
+                left: need_int(value, "Left")?
+                top: need_int(value, "Top")?
+                width: need_int(value, "Width")?
+                height: need_int(value, "Height")?
+            }
+        }
+        .None => Area { left: 0, top: 0, width: 0, height: 0 }
+    }
+    Placement { normal: area, maximised: need_flag(c, "Maximised")? }
+}
+
+priv fn read_playday(c: std.json.Cursor) -> PlayDay fails { Unfit } {
+    let date: (i32, u8, u8) = match json_field(c, "Date") {
+        .Some(value) => {
+            let .Some(text) = json_text(value) else { fail Unfit {} }
+            let .Some(parsed) = parse_iso_date(text) else { fail Unfit {} }
+            parsed
+        }
+        .None => (1, 1, 1)
+    }
+    let (year, month, day): (i32, u8, u8) = date
+    PlayDay { year: year, month: month, day: day, seconds: need_int(c, "Seconds")? }
+}
+
+priv fn read_groups(c: std.json.Cursor) -> Vec<str> fails { Unfit, std.json.Bad } {
+    let groups: Vec<str> = []
+    if opt_array(c, "Groups")? is .Some(found) {
+        let list: std.json.Cursor = found
+        while list.next_elem()? is .Some(item) {
+            if opt_text(item)? is .Some(group) {
+                groups.push(group)
+            }
+        }
+    }
+    groups
+}
+
+priv fn read_preference(c: std.json.Cursor) -> Preference fails { Unfit, std.json.Bad } {
+    let playtime: Vec<PlayDay> = []
+    if opt_array(c, "Playtime")? is .Some(found) {
+        let list: std.json.Cursor = found
+        while list.next_elem()? is .Some(item) {
+            if json_null(item) {
+                continue
+            }
+            if !json_object(item) {
+                fail Unfit {}
+            }
+            playtime.push(read_playday(item)?)
+        }
+    }
+    let placement: Option<Placement> = match opt_object(c, "Placement")? {
+        .Some(value) => .Some(read_placement(value)?)
+        .None => .None
+    }
+    let played: Option<(i64, i64)> = read_moment(c, "Played")?
+    let raw: Preference = Preference {
+        choice: need_text(c, "Choice")?
+        nickname: need_text(c, "Nickname")?
+        options: need_text(c, "Options")?
+        hidden: need_flag(c, "Hidden")?
+        played_unix: .None
+        groups: read_groups(c)?
+        note: need_text(c, "Note")?
+        placement: placement
+        playtime: playtime
+    }
+    if played is .Some((secs, ticks)) {
+        raw.played_unix = .Some(secs)
+        raw.played_ticks = ticks
+    }
+    Preference.tidy(raw)
+}
+
+priv fn read_credentials(c: std.json.Cursor) -> Option<Credentials> fails { Unfit } {
+    let access: Option<str> = need_text(c, "AccessToken")?
+    let refresh: Option<str> = need_text(c, "RefreshToken")?
+    let id_token: Option<str> = need_text(c, "IdToken")?
+    let creds: Credentials = Credentials {
+        access_token: access ?? ""
+        refresh_token: refresh ?? ""
+        id_token: id_token ?? ""
+    }
+    if creds.complete() { .Some(creds) } else { .None }
+}
+
+priv fn read_account(c: std.json.Cursor) -> Account fails { Unfit, std.json.Bad } {
+    if !json_object(c) {
+        fail Unfit {}
+    }
+    let .Some(id) = need_text(c, "Id")? else { fail Unfit {} }
+    let .Some(name) = need_text(c, "Name")? else { fail Unfit {} }
+    let .Some(session_id) = need_text(c, "SessionId")? else { fail Unfit {} }
+    let .Some(list) = opt_array(c, "Characters")? else { fail Unfit {} }
+    let characters: Vec<Character> = []
+    while list.next_elem()? is .Some(item) {
+        characters.push(read_character(item)?)
+    }
+
+    let saved: Map<str, Preference> = Map.new()
+    if opt_object(c, "Preferences")? is .Some(found) {
+        let entries: std.json.Cursor = found
+        while entries.next_field()? is .Some(f) {
+            if json_null(f.value) {
+                let _ = saved.shift_remove(f.key_str()?)
+            } else if json_object(f.value) {
+                saved.insert(f.key_str()?, read_preference(f.value)?)
+            } else {
+                fail Unfit {}
+            }
+        }
+    }
+    if json_field(c, "Choices") is .Some(found) {
+        let choices: std.json.Cursor = found
+        if json_object(choices) {
+            while choices.next_field()? is .Some(f) {
+                let id: str = f.key_str()?
+                let current: Preference = saved.lookup(id) ?? Preference.empty()
+                if current.choice is .None && json_text(f.value) is .Some(choice) {
+                    current.choice = clean_str(choice)
+                    saved.insert(move id, move current)
+                }
+            }
+        }
+    }
+    let credentials: Option<Credentials> = match opt_object(c, "Credentials")? {
+        .Some(value) => read_credentials(value)?
+        .None => .None
+    }
+
+    let preferences: Map<str, Preference> = Map.new()
+    saved.for_each { k, v =>
+        if !v.is_none() {
+            preferences.insert(k.clone(), v.clone())
+        }
+    }
+    Account {
+        id: id
+        name: name
+        session_id: session_id
+        characters: characters
+        preferences: preferences
+        credentials: credentials
+    }
+}
+
+pub fn accounts_from_json(json: str) -> Vec<Account> fails { BackupError } {
+    if !json_whole(json) {
+        fail vault_damaged()
+    }
+    try {
+        let list: std.json.Cursor = std.json.Cursor.new(json)
+        if !json_array(list) {
+            fail vault_damaged()
+        }
+        let accounts: Vec<Account> = []
+        while list.next_elem()? is .Some(item) {
+            accounts.push(read_account(item)?)
+        }
+        accounts
+    } catch {
+        std.json.Bad { .. } => fail vault_damaged()
+        Unfit {} => fail vault_damaged()
+        BackupError { message } => fail BackupError { message: message }
+    }
+}
+
+pub fn aside_tag(now_unix: i64) -> str {
+    let text: str = format_moment(now_unix, 0)
+    text[0..19].clone().replace("-", "").replace(":", "").replace("T", "-")
+}

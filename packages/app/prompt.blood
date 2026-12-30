@@ -1,0 +1,59 @@
+namespace jm.app
+
+pub enum Asked {
+    Name(str)
+    Note(str)
+    Options { id: str, client: str }
+    NewGroup(str)
+    GroupName(str)
+}
+
+pub struct Prompt {
+    pub title: str
+    pub question: str
+    pub note: str
+    pub answer: ui.TextField
+    pub limit: u64
+    pub asked: Asked
+    pub focus: ui.Id = ui.Id.none()
+    pub h: f32 = 180.0
+    pub sized: bool = false
+    pub placed: bool = false
+}
+
+pub const PROMPT_W: f32 = 364.0
+
+pub fn answer_id() -> ui.Id { ui.key("ask").child("answer").child("edit") }
+
+pub fn Prompt.height(p: Prompt, l: Look, question: u64, note: u64) -> f32 {
+    std.f32.round(16.0 + (question + note).to_f32() * l.line(.Body) + 8.0 + 32.0 + 6.0 + 16.0 + l.line(.Body) + 18.0 + 20.0)
+}
+
+pub fn Prompt.type_text(mut p: Prompt, change: ui.FieldChange) {
+    let before = p.answer.clone()
+    let _ = p.answer.apply_change(change)
+    limit(mut p.answer, before, p.limit)
+}
+
+pub fn draw_prompt(p: Prompt, l: Look, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style.plain().with_bg(l.back))
+    let flow = Flow { y: 16.0 }
+    let room = PROMPT_W - 40.0
+    v.key(.Enter, ui.Mods {}, .SaveAnswer)
+    v.key(.Escape, ui.Mods {}, .DropAnswer)
+    v.col("ask", ui.Box { w: .Fill, h: .Fill, style: st, pad: inset(20.0, 16.0, 20.0, 0.0) }) { mut v =>
+        wrapped("question", p.question, l, l.text, room, false, mut flow, mut v)
+        flow.gap("g1", 8.0, mut v)
+        field("answer", .Answer, p.question, "", p.answer, room, p.focus, l, mut v)
+        flow.y += 32.0
+        flow.gap("g2", 6.0, mut v)
+        wrapped("note", p.note, l, l.quiet, room, false, mut flow, mut v)
+        flow.gap("g3", 16.0, mut v)
+        let button = l.line(.Body) + 18.0
+        let spot = flow.spot(button, button)
+        v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            press(Press { key: "save", label: "Save", accent: true, min_w: 80.0, spot }, l, .SaveAnswer, mut v)
+            press(Press { key: "cancel", label: "Cancel", min_w: 80.0, spot }, l, .DropAnswer, mut v)
+        }
+    }
+}

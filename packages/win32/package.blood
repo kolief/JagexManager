@@ -1,0 +1,16 @@
+Package {
+    name: "jm.win32"
+    version: "0.5.0"
+    deps: [
+        Dep { name: "jm.core", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: ["jm_win32_*"]
+        windows: Link {
+            c_sources: ["c/win32_shim.c", "c/window.c", "c/relay.c", "c/inbox.c", "c/jumps.c", "c/login.c"]
+            include_dirs: ["vendor/webview2"]
+            lib_dirs: ["vendor/webview2/x64"]
+            libs: ["WebView2LoaderStatic", "libvcruntime", "uuid", "propsys", "crypt32", "advapi32", "user32", "kernel32", "dwmapi", "shell32", "ole32", "psapi", "comdlg32", "gdi32"]
+        }
+    }
+}

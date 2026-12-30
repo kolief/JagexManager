@@ -1,0 +1,143 @@
+namespace jm.app
+
+pub fn draw_main(p: Page, mut v: ui.View<Msg>) {
+    let l = p.look
+    let w = v.width()
+    let st = v.style(ui.Style.plain().with_bg(l.back))
+    v.key(.Char { ch: 0x66u32 }, ui.Mods { ctrl: true }, .Find)
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        draw_body(p, w, st, mut v)
+        if p.covered {
+            v.col("veil", ui.Box { w: .Fill, h: .Fill }) { mut v => () }
+            v.on_input { move e => veil_reply(move e) }
+        }
+    }
+}
+
+pub fn veil_id() -> ui.Id { ui.key("root").child("veil") }
+
+priv fn veil_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    match move e.kind {
+        .Down { .. } => .Send(.CloseMenu)
+        .Key { key, .. } => .Send(.Press(key))
+        .Text { text } => .Send(.Letter(text))
+        .Move | .Up { .. } | .Wheel { .. } => .Take
+        _ => .Pass
+    }
+}
+
+priv fn draw_body(p: Page, w: f32, st: ui.StyleId, mut v: ui.View<Msg>) {
+    v.col("body", ui.Box { w: .Fill, h: .Fill, style: st }) { mut v =>
+        let l = p.look
+        draw_top(p, w, mut v)
+        let accounts = p.tab == .Accounts
+        let mark = l.line(.Tab) + 8.0
+        let flow = Flow { y: 28.0 + if accounts { std.num.max(mark, l.line(.Body) + 18.0) } else { mark } }
+        match p.tab {
+            .Accounts => draw_accounts(p, w, mut flow, mut v)
+            .Settings => draw_settings(p, w, mut flow, mut v)
+        }
+        draw_update(p, w, mut v)
+        draw_status(p, w, mut v)
+    }
+}
+
+priv fn tab(key: str, text: str, on: bool, l: Look, move msg: Msg, mut v: ui.View<Msg>) -> f32 {
+    let w = std.f32.ceil(v.measure_text(text, l.font(.Tab)))
+    let st = l.ink(.Tab, if on { l.text } else { l.quiet }).with_hover_color(l.text)
+    let mark = v.style(ui.Style.plain().with_bg(if on { l.accent.rest } else { ui.Color.clear() }).with_radius(2.0))
+    v.col(key, ui.Box { w: fixed(w), h: .Hug, gap: 4.0 }) { mut v =>
+        v.on_click(move msg)
+        let h = std.f32.round(l.line(.Tab))
+        if l.game {
+            v.text_box("text", text, fixed(w), fixed(h), v.style(st))
+        } else {
+            print("text", text, fixed(w), h, st, mut v)
+        }
+        v.rect("mark", ui.Box { w: fixed(w), h: fixed(4.0), style: mark })
+    }
+    v.describe_radio(on)
+    w
+}
+
+priv fn draw_top(p: Page, w: f32, mut v: ui.View<Msg>) {
+    let l = p.look
+    let accounts = p.tab == .Accounts
+    let mark = l.line(.Tab) + 8.0
+    let h = std.f32.round(if accounts { std.num.max(mark, l.line(.Body) + 18.0) } else { mark })
+    let clip = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
+    v.row("top", ui.Box { w: .Fill, h: .Hug, pad: inset(20.0, 16.0, 20.0, 12.0) }) { mut v =>
+        let first = tab("accounts", "Accounts", accounts, l, .Show(.Accounts), mut v)
+        v.spacer("tab-gap", fixed(20.0), fixed(h))
+        let second = tab("settings", "Settings", !accounts, l, .Show(.Settings), mut v)
+        v.spacer("tab-end", fixed(20.0), fixed(h))
+        let room = w - 80.0 - first - second
+        if accounts && room > 0.0 {
+            v.row("actions", ui.Box { w: fixed(room), h: fixed(h), justify: .End, style: clip }) { mut v =>
+                press(Press { key: "windows", icon: "\u{E737}", icon_size: 14.0, name: "Game windows", tip: "Game windows", spot: Spot { h } }, l, .OfferWindows(press_id("windows", v)), mut v)
+                v.spacer("gap", fixed(8.0), fixed(1.0))
+                press(Press { key: "add", icon: "\u{E710}", label: "Add account", accent: true, min_w: if l.game { 0.0 } else { 122.0 }, spot: Spot { h } }, l, .SignIn, mut v)
+            }
+        }
+    }
+}
+
+priv fn bar(key: str, l: Look, w: f32, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style.plain().with_bg(l.card))
+    let edge = v.style(ui.Style.plain().with_bg(l.stroke))
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: st }) { mut v =>
+        v.rect("edge", ui.Box { w: .Fill, h: fixed(1.0), style: edge })
+        v.row("in", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: inset(20.0, 8.0, 20.0, 8.0) }) { mut v =>
+            body(mut v)
+        }
+    }
+}
+
+priv fn draw_status(p: Page, w: f32, mut v: ui.View<Msg>) {
+    let .Some(text) = p.status else { return }
+    let l = p.look
+    bar("status", l, w, mut v) { mut v =>
+        let side = if p.status_action is .Some(label) { v.measure_text(label, l.font(.Body)) + 12.0 } else { 0.0 }
+        wrapped("text", text, l, l.quiet, w - 40.0 - side, false, mut Flow { y: 0.0 }, mut v)
+        v.describe_live_polite()
+        if p.status_action is .Some(label) {
+            v.spacer("gap", fixed(12.0), fixed(1.0))
+            link("act", label, l, .Body, .TakeSuggestion, mut v)
+        }
+    }
+}
+
+priv fn draw_update(p: Page, w: f32, mut v: ui.View<Msg>) {
+    let .Some(text) = p.update else { return }
+    let l = p.look
+    let font = l.font(.Body)
+    let links = v.measure_text("View release", font) + v.measure_text("Not now", font) + 24.0
+    bar("update", l, w, mut v) { mut v =>
+        v.row("text", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            cut("line", text, l, .Body, l.text, w - 40.0 - links, mut v)
+        }
+        v.spacer("gap", fixed(12.0), fixed(1.0))
+        link("open", "View release", l, .Body, .OpenUpdate, mut v)
+        v.spacer("gap2", fixed(12.0), fixed(1.0))
+        link("later", "Not now", l, .Body, .DismissUpdate, mut v)
+    }
+}
+
+pub fn card(key: str, l: Look, pad: ui.Insets, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style.plain().with_bg(l.card).with_border(1.0, l.rim).with_radius(8.0))
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: st, pad }) { mut v => body(mut v) }
+}
+
+pub fn edge(l: Look, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style.plain().with_bg(l.stroke))
+    v.rect("edge", ui.Box { w: .Fill, h: fixed(1.0), style: st })
+}
+
+pub fn pane(p: Page, key: str, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.stack("pane", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.scroll(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("list", ui.Box { w: .Fill, h: .Hug, pad: inset(20.0, 0.0, 20.0, 0.0) }) { mut v => body(mut v) }
+        }
+        scrollbar(p.scroll, p.look, p.scroll.view, mut v)
+    }
+}

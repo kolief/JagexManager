@@ -1,0 +1,40 @@
+namespace ui
+
+pub const FRACTIONAL_ADVANCE_PT: f32 = 7.375
+
+pub const FRACTIONAL_LINE_H_PT: f32 = 16.25
+
+@derive(Copy)
+pub struct TestText {
+    outline: ui.OutlineText = ui.OutlineText { advance: 7.375, line: 16.25, ascent: 12.1875, cap: 9.140625 }
+}
+
+fn test_text_pos_or(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) && v > 0.0 { std.num.min<f32>(v, ui.MAX_LAYOUT_F32) } else { fallback }
+}
+
+pub fn TestText.fractional(advance: f32, line_h: f32) -> ui.TestText {
+    let adv = test_text_pos_or(advance, ui.FRACTIONAL_ADVANCE_PT)
+    let lh = test_text_pos_or(line_h, ui.FRACTIONAL_LINE_H_PT)
+    ui.TestText {
+        outline: ui.OutlineText { advance: adv, line: lh, ascent: lh * 0.75, cap: lh * 0.5625 }
+    }
+}
+
+pub fn TestText.default_fractional() -> ui.TestText {
+    ui.TestText.fractional(ui.FRACTIONAL_ADVANCE_PT, ui.FRACTIONAL_LINE_H_PT)
+}
+
+pub fn TestText.as_outline(t: ui.TestText) -> ui.OutlineText { t.outline }
+
+impl ui.engine.TextSystem for ui.TestText {
+    fn line(t: ui.TestText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics {
+        ui.engine.TextSystem.line(t.outline, font, bytes, at, len)
+    }
+    fn wrap(t: ui.TestText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics {
+        ui.engine.TextSystem.wrap(t.outline, font, bytes, at, len, width)
+    }
+    fn empty(t: ui.TestText, font: ui.Font) -> ui.engine.GlyphMetrics {
+        ui.engine.TextSystem.empty(t.outline, font)
+    }
+}

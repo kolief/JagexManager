@@ -1,0 +1,193 @@
+namespace jm.core
+
+priv const PROFILE_NAME_LIMIT: u64 = 64
+
+priv fn space_at(s: str, at: u64) -> u64 {
+    if at >= s.len() || !s.is_char_boundary(at) {
+        return 0
+    }
+    let first: u8 = s.byte(at)
+    let width: u64 = if first < 0x80 { 1 } else if first < 0xE0 { 2 } else if first < 0xF0 { 3 } else { 4 }
+    if is_blank(s[at..(at + width)].clone()) { width } else { 0 }
+}
+
+priv fn space_before(s: str, at: u64) -> bool {
+    let from: u64 = at
+    while from > 0 {
+        from -= 1
+        if s.is_char_boundary(from) {
+            return space_at(s, from) > 0
+        }
+    }
+    true
+}
+
+priv fn skip_space(s: str, from: u64) -> u64 {
+    let at: u64 = from
+    loop {
+        let width: u64 = space_at(s, at)
+        if width == 0 {
+            return at
+        }
+        at += width
+    }
+}
+
+priv fn prof_is_usable_name(name: str) -> bool {
+    if name.is_empty() || text_len(name) > PROFILE_NAME_LIMIT {
+        return false
+    }
+    if name != trim_text(name) {
+        return false
+    }
+    if name.starts_with("$") || name.ends_with("\\") {
+        return false
+    }
+    for c in name.chars() {
+        if c == 34 || is_control(c) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn profiles_parse_json(json: str) -> Vec<str> {
+    if !json_whole(json) {
+        return []
+    }
+    let root = std.json.Cursor.new(json)
+    let .Some(profiles) = json_field(root, "profiles") else { return [] }
+    if !json_array(profiles) {
+        return []
+    }
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    try {
+        while profiles.next_elem()? is .Some(item) {
+            let .Some(name) = field_text(item, "name") else { continue }
+            let key = fold_text(name)
+            if prof_is_usable_name(name) && !seen.contains(key) {
+                seen.insert(move key)
+                out.push(move name)
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => return []
+    }
+    out.sort_by { a, b => order_text(a, b) }
+    out
+}
+
+pub fn profiles_read(path: str) -> Vec<str> needs { std.sys.Fs } {
+    if !is_file(path) {
+        return []
+    }
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return [] }
+    profiles_parse_json(read_lossy(data))
+}
+
+priv struct ProfFlagMatch {
+    start: u64
+    end: u64
+    value: str
+}
+
+priv fn prof_starts_with_at(s: str, pos: u64, prefix: str) -> bool {
+    if pos + prefix.len() > s.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(pos + i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn prof_find_flag_from(s: str, from: u64) -> Option<ProfFlagMatch> {
+    let n = s.len()
+    for i in from..n {
+        if !prof_starts_with_at(s, i, "--profile") || !space_before(s, i) {
+            continue
+        }
+        let j = i + 9
+        if j < n && s.byte(j) == '=' {
+            j += 1
+        } else {
+            let next = skip_space(s, j)
+            if next == j {
+                continue
+            }
+            j = next
+        }
+        if j >= n {
+            continue
+        }
+        if s.byte(j) == 34 {
+            let k = j + 1
+            while k < n && s.byte(k) != 34 {
+                k += 1
+            }
+            if k < n {
+                return .Some(ProfFlagMatch { start: i, end: skip_space(s, k + 1), value: s[(j + 1)..k].clone() })
+            }
+        } else {
+            let k = j
+            while k < n && s.byte(k) != 34 && space_at(s, k) == 0 {
+                k += 1
+            }
+            if k > j {
+                return .Some(ProfFlagMatch { start: i, end: skip_space(s, k), value: s[j..k].clone() })
+            }
+        }
+    }
+    .None
+}
+
+priv fn prof_strip_flags(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pos: u64 = 0
+    while pos < s.len() {
+        match prof_find_flag_from(s, pos) {
+            .Some(m) => {
+                if m.start > pos {
+                    out.push_str(s[pos..m.start])
+                }
+                pos = m.end
+            }
+            .None => {
+                out.push_str(s[pos..s.len()])
+                pos = s.len()
+            }
+        }
+    }
+    let res = try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+    trim_text(res)
+}
+
+pub fn profiles_of(options: Option<str>) -> Option<str> {
+    let .Some(opts) = options else { return .None }
+    match prof_find_flag_from(opts, 0) {
+        .Some(m) => .Some(m.value)
+        .None => .None
+    }
+}
+
+pub fn profiles_pick(own: Option<str>, shared: Option<str>, profile: str) -> Option<str> {
+    let base = match own {
+        .Some(o) => o
+        .None => shared ?? ""
+    }
+    let rest = prof_strip_flags(base)
+    let flag = if has_space(profile) {
+        "--profile=\"$profile\""
+    } else {
+        "--profile=$profile"
+    }
+    let picked = if rest.is_empty() {
+        flag
+    } else {
+        "$flag $rest"
+    }
+    if clean_opt(shared) == .Some(picked.clone()) { .None } else { .Some(picked) }
+}

@@ -1,0 +1,282 @@
+namespace jm.core
+
+priv struct Unfit {}
+
+priv const HEX: str = "0123456789ABCDEF"
+
+priv fn push_unit(mut out: std.bytes.Bytes, unit: u32) {
+    out.push_str("\\u")
+    out.push_byte(HEX.byte((unit >> 12).to_u64() & 15))
+    out.push_byte(HEX.byte((unit >> 8).to_u64() & 15))
+    out.push_byte(HEX.byte((unit >> 4).to_u64() & 15))
+    out.push_byte(HEX.byte(unit.to_u64() & 15))
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34)
+    for c in s.chars() {
+        if c == 92 {
+            out.push_str("\\\\")
+        } else if c == 8 {
+            out.push_str("\\b")
+        } else if c == 9 {
+            out.push_str("\\t")
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 12 {
+            out.push_str("\\f")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else if c < 32 || c == 34 || c == 38 || c == 39 || c == 43 || c == 60 || c == 62 || c == 96 || (c > 126 && c <= 0xFFFF) {
+            push_unit(mut out, c)
+        } else if c > 0xFFFF {
+            let rest: u32 = c - 0x10000
+            push_unit(mut out, 0xD800 + (rest >> 10))
+            push_unit(mut out, 0xDC00 + (rest & 0x3FF))
+        } else {
+            out.push_byte(c.to_u8())
+        }
+    }
+    out.push_byte(34)
+}
+
+priv fn push_opt_text(mut out: std.bytes.Bytes, s: Option<str>) {
+    match s {
+        .Some(v) => push_text(mut out, v)
+        .None => out.push_str("null")
+    }
+}
+
+priv fn push_flag(mut out: std.bytes.Bytes, v: bool) {
+    out.push_str(if v { "true" } else { "false" })
+}
+
+priv fn pretty_json(compact: str) -> str {
+    let pretty: str = std.json.format_pretty(compact) catch { std.json.Bad { .. } => return compact.clone() }
+    pretty.replace("\n", "\r\n")
+}
+
+priv fn json_whole(text: [u8]) -> bool {
+    try {
+        let c = std.json.Cursor.new(text)
+        c.skip_value()?
+        c.at_end()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn hex_unit(raw: [u8], at: u64) -> u32 {
+    let unit: u32 = 0
+    for i in at..(at + 4) {
+        let digit: u8 = if i < raw.len { hex_val(raw[i]) ?? 0 } else { 0 }
+        unit = unit * 16 + digit.to_u32()
+    }
+    unit
+}
+
+priv fn has_lone_half(raw: [u8]) -> bool {
+    let i: u64 = 0
+    while i < raw.len {
+        if raw[i] != 92 {
+            i += 1
+        } else if i + 1 < raw.len && raw[i + 1] == 'u' {
+            let unit: u32 = hex_unit(raw, i + 2)
+            i += 6
+            if unit >= 0xDC00 && unit <= 0xDFFF {
+                return true
+            }
+            if unit >= 0xD800 && unit <= 0xDBFF {
+                if !(i + 1 < raw.len && raw[i] == 92 && raw[i + 1] == 'u') {
+                    return true
+                }
+                let low: u32 = hex_unit(raw, i + 2)
+                if low < 0xDC00 || low > 0xDFFF {
+                    return true
+                }
+                i += 6
+            }
+        } else {
+            i += 2
+        }
+    }
+    false
+}
+
+priv fn json_text(c: std.json.Cursor) -> Option<str> {
+    try {
+        if !(c.kind()? is .Str) || has_lone_half(c.raw()?) {
+            return .None
+        }
+        .Some(c.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn json_int(c: std.json.Cursor) -> Option<i32> {
+    let raw: [u8] = c.raw() catch { std.json.Bad { .. } => return .None }
+    if raw.len == 0 {
+        return .None
+    }
+    let negative: bool = raw[0] == '-'
+    let i: u64 = if negative { 1 } else { 0 }
+    if i >= raw.len || raw.len > i + 10 {
+        return .None
+    }
+    let value: i64 = 0
+    while i < raw.len {
+        if raw[i] < '0' || raw[i] > '9' {
+            return .None
+        }
+        value = value * 10 + (raw[i] - '0').to_i64()
+        i += 1
+    }
+    let signed: i64 = if negative { -value } else { value }
+    if signed < -2147483648 || signed > 2147483647 { .None } else { .Some(signed.to_i32()) }
+}
+
+priv fn json_flag(c: std.json.Cursor) -> Option<bool> {
+    try {
+        if c.kind()? is .Bool { .Some(c.as_bool()?) } else { .None }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn json_null(c: std.json.Cursor) -> bool {
+    try {
+        c.kind()? is .Null
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn json_object(c: std.json.Cursor) -> bool {
+    try {
+        c.kind()? is .Object
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn json_array(c: std.json.Cursor) -> bool {
+    try {
+        c.kind()? is .Array
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn skip_blank(raw: [u8], from: u64) -> u64 {
+    let at: u64 = from
+    while at < raw.len && (raw[at] == 32 || raw[at] == 9 || raw[at] == 10 || raw[at] == 13) {
+        at += 1
+    }
+    at
+}
+
+priv fn last_field(raw: [u8], name: str, fold: bool) -> Option<(u64, u64)> fails { std.json.Bad } {
+    let found: Option<(u64, u64)> = .None
+    let at: u64 = skip_blank(raw, 0) + 1
+    loop {
+        at = skip_blank(raw, at)
+        if at < raw.len && raw[at] == ',' {
+            at = skip_blank(raw, at + 1)
+        }
+        if at >= raw.len || raw[at] != 34 {
+            break
+        }
+        let key_at: u64 = at
+        std.json.skip_value(raw, mut at)?
+        let key: [u8] = raw[(key_at + 1)..(at - 1)]
+        let same: bool = if fold { same_text(std.json.key_str(key)?, name) } else { std.json.key_eq(key, name) }
+        at = skip_blank(raw, skip_blank(raw, at) + 1)
+        let start: u64 = at
+        std.json.skip_value(raw, mut at)?
+        if same {
+            found = .Some((start, at))
+        }
+    }
+    found
+}
+
+priv fn pick_field(c: std.json.Cursor, name: str, fold: bool) -> Option<std.json.Cursor> from { c } {
+    if !json_object(c) {
+        return .None
+    }
+    try {
+        let raw: [u8] = c.raw()?
+        match last_field(raw, name, fold)? {
+            .Some((start, end)) => .Some(std.json.Cursor.new(raw[start..end]))
+            .None => .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn json_field(c: std.json.Cursor, name: str) -> Option<std.json.Cursor> from { c } {
+    pick_field(c, name, false)
+}
+
+priv fn field_fold(c: std.json.Cursor, name: str) -> Option<std.json.Cursor> from { c } {
+    pick_field(c, name, true)
+}
+
+priv fn field_text(c: std.json.Cursor, name: str) -> Option<str> {
+    let .Some(value) = json_field(c, name) else { return .None }
+    json_text(value)
+}
+
+priv fn field_int(c: std.json.Cursor, name: str) -> Option<i32> {
+    let .Some(value) = json_field(c, name) else { return .None }
+    json_int(value)
+}
+
+priv fn need_text(c: std.json.Cursor, name: str) -> Option<str> fails { Unfit } {
+    let .Some(value) = json_field(c, name) else { return .None }
+    opt_text(value)?
+}
+
+priv fn opt_text(value: std.json.Cursor) -> Option<str> fails { Unfit } {
+    if json_null(value) {
+        return .None
+    }
+    let .Some(text) = json_text(value) else { fail Unfit {} }
+    .Some(text)
+}
+
+priv fn need_flag(c: std.json.Cursor, name: str) -> bool fails { Unfit } {
+    let .Some(value) = json_field(c, name) else { return false }
+    let .Some(flag) = json_flag(value) else { fail Unfit {} }
+    flag
+}
+
+priv fn need_int(c: std.json.Cursor, name: str) -> i32 fails { Unfit } {
+    let .Some(value) = json_field(c, name) else { return 0 }
+    let .Some(number) = json_int(value) else { fail Unfit {} }
+    number
+}
+
+priv fn opt_object(c: std.json.Cursor, name: str) -> Option<std.json.Cursor> from { c } fails { Unfit } {
+    let .Some(value) = json_field(c, name) else { return .None }
+    if json_null(value) {
+        return .None
+    }
+    if !json_object(value) {
+        fail Unfit {}
+    }
+    .Some(value)
+}
+
+priv fn opt_array(c: std.json.Cursor, name: str) -> Option<std.json.Cursor> from { c } fails { Unfit } {
+    let .Some(value) = json_field(c, name) else { return .None }
+    if json_null(value) {
+        return .None
+    }
+    if !json_array(value) {
+        fail Unfit {}
+    }
+    .Some(value)
+}

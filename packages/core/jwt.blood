@@ -1,0 +1,163 @@
+namespace jm.core
+
+priv const B64URL_ALPHA: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+priv fn jwt_malformed() -> AuthError {
+    AuthError { message: "Jagex returned a malformed ID token." }
+}
+
+priv fn b64url_value(b: u8) -> Option<u8> {
+    if b >= 'A' && b <= 'Z' {
+        return .Some(b - 'A')
+    }
+    if b >= 'a' && b <= 'z' {
+        return .Some((b - 'a') + 26)
+    }
+    if b >= '0' && b <= '9' {
+        return .Some((b - '0') + 52)
+    }
+    if b == '-' {
+        return .Some(62)
+    }
+    if b == '_' {
+        return .Some(63)
+    }
+    .None
+}
+
+pub fn base64url_encode(data: [u8]) -> str {
+    let n: u64 = data.len()
+    if n == 0 {
+        return ""
+    }
+    let out_len: u64 = ((n * 4) + 2) / 3
+    let out = std.bytes.Bytes.with_capacity(out_len)
+    let i: u64 = 0
+    while i + 3 <= n {
+        let b0: u64 = data[i].to_u64()
+        let b1: u64 = data[i + 1].to_u64()
+        let b2: u64 = data[i + 2].to_u64()
+        out.push_byte(B64URL_ALPHA.byte(b0 >> 2))
+        out.push_byte(B64URL_ALPHA.byte(((b0 & 3) << 4) | (b1 >> 4)))
+        out.push_byte(B64URL_ALPHA.byte(((b1 & 15) << 2) | (b2 >> 6)))
+        out.push_byte(B64URL_ALPHA.byte(b2 & 63))
+        i += 3
+    }
+    let rem: u64 = n - i
+    if rem == 1 {
+        let b0: u64 = data[i].to_u64()
+        out.push_byte(B64URL_ALPHA.byte(b0 >> 2))
+        out.push_byte(B64URL_ALPHA.byte((b0 & 3) << 4))
+    } else if rem == 2 {
+        let b0: u64 = data[i].to_u64()
+        let b1: u64 = data[i + 1].to_u64()
+        out.push_byte(B64URL_ALPHA.byte(b0 >> 2))
+        out.push_byte(B64URL_ALPHA.byte(((b0 & 3) << 4) | (b1 >> 4)))
+        out.push_byte(B64URL_ALPHA.byte((b1 & 15) << 2))
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn drop_padding(text: str) -> str {
+    let n: u64 = text.len()
+    if n % 4 != 0 {
+        text.clone()
+    } else if text.ends_with("==") {
+        text[0..(n - 2)].clone()
+    } else if text.ends_with("=") {
+        text[0..(n - 1)].clone()
+    } else {
+        text.clone()
+    }
+}
+
+pub fn base64url_decode(padded: str) -> Vec<u8> fails { AuthError } {
+    let text: str = drop_padding(padded)
+    let n: u64 = text.len()
+    if n == 0 {
+        return []
+    }
+    let rem: u64 = n % 4
+    if rem == 1 {
+        fail jwt_malformed()
+    }
+    let out_len: u64 = (n / 4) * 3 + (if rem == 2 { 1 } else if rem == 3 { 2 } else { 0 })
+    let out = Vec.with_capacity<u8>(out_len)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let .Some(v0) = b64url_value(text.byte(i)) else { fail jwt_malformed() }
+        let .Some(v1) = b64url_value(text.byte(i + 1)) else { fail jwt_malformed() }
+        let .Some(v2) = b64url_value(text.byte(i + 2)) else { fail jwt_malformed() }
+        let .Some(v3) = b64url_value(text.byte(i + 3)) else { fail jwt_malformed() }
+        out.push((v0 << 2) | (v1 >> 4))
+        out.push(((v1 & 15) << 4) | (v2 >> 2))
+        out.push(((v2 & 3) << 6) | v3)
+        i += 4
+    }
+    if rem == 2 {
+        let .Some(v0) = b64url_value(text.byte(i)) else { fail jwt_malformed() }
+        let .Some(v1) = b64url_value(text.byte(i + 1)) else { fail jwt_malformed() }
+        out.push((v0 << 2) | (v1 >> 4))
+    } else if rem == 3 {
+        let .Some(v0) = b64url_value(text.byte(i)) else { fail jwt_malformed() }
+        let .Some(v1) = b64url_value(text.byte(i + 1)) else { fail jwt_malformed() }
+        let .Some(v2) = b64url_value(text.byte(i + 2)) else { fail jwt_malformed() }
+        out.push((v0 << 2) | (v1 >> 4))
+        out.push(((v1 & 15) << 4) | (v2 >> 2))
+    }
+    out
+}
+
+priv fn jwt_payload_bytes(token: str) -> Vec<u8> fails { AuthError } {
+    let parts = token.split(".")
+    if parts.len() != 3 {
+        fail jwt_malformed()
+    }
+    base64url_decode(parts[1])?
+}
+
+priv fn jwt_object(token: str) -> Vec<u8> fails { AuthError } {
+    let payload = jwt_payload_bytes(token)?
+    if !json_whole(payload.view_of()) || !json_object(std.json.Cursor.new(payload.view_of())) {
+        fail jwt_malformed()
+    }
+    payload
+}
+
+pub fn jwt_claim(token: str, name: str) -> Option<str> fails { AuthError } {
+    let payload = jwt_object(token)?
+    field_text(std.json.Cursor.new(payload.view_of()), name)
+}
+
+pub fn jwt_time(token: str, name: str) -> Option<i64> fails { AuthError } {
+    let payload = jwt_object(token)?
+    let root = std.json.Cursor.new(payload.view_of())
+    let .Some(value) = json_field(root, name) else { return .None }
+    let kind = value.kind() catch { std.json.Bad { .. } => return .None }
+    if kind != .Number {
+        return .None
+    }
+    let time = value.as_f64() catch { std.json.Bad { .. } => return .None }
+    if std.f64.is_finite(time) { .Some(time.to_i64()) } else { .None }
+}
+
+pub fn Credentials.subject(c: Credentials) -> Option<str> fails { AuthError } {
+    jwt_claim(c.id_token, "sub")?
+}
+
+pub fn Credentials.issued(c: Credentials) -> i64 fails { AuthError } {
+    jwt_time(c.id_token, "iat")? ?? 0
+}
+
+pub fn Credentials.complete(c: Credentials) -> bool {
+    if c.id_token.is_empty() || c.access_token.is_empty() || c.refresh_token.is_empty() {
+        return false
+    }
+    let sub = Credentials.subject(c) catch { AuthError { .. } => return false }
+    let .Some(s) = sub else { return false }
+    if s.is_empty() {
+        return false
+    }
+    let iat = Credentials.issued(c) catch { AuthError { .. } => return false }
+    iat > 0
+}

@@ -1,0 +1,172 @@
+namespace jm.core
+
+@derive(Copy, Eq)
+pub struct Area {
+    pub left: i32
+    pub top: i32
+    pub width: i32
+    pub height: i32
+}
+
+@derive(Copy, Eq)
+pub struct Placement {
+    pub normal: Area
+    pub maximised: bool
+}
+
+@derive(Copy, Eq)
+pub struct PlayDay {
+    pub year: i32
+    pub month: u8
+    pub day: u8
+    pub seconds: i32
+}
+
+@derive(Copy, Eq)
+pub struct Membership {
+    pub ends_unix: Option<i64>
+    pub renews: bool
+    pub ends_ticks: i64 = 0
+}
+
+@derive(Eq)
+pub struct Character {
+    pub id: str
+    pub name: str
+    pub membership: Option<Membership>
+}
+
+@derive(Eq)
+pub struct Credentials {
+    pub access_token: str
+    pub refresh_token: str
+    pub id_token: str
+}
+
+@derive(Eq)
+pub struct Preference {
+    pub choice: Option<str>
+    pub nickname: Option<str>
+    pub options: Option<str>
+    pub hidden: bool
+    pub played_unix: Option<i64>
+    pub groups: Vec<str>
+    pub note: Option<str>
+    pub placement: Option<Placement>
+    pub playtime: Vec<PlayDay>
+    pub played_ticks: i64 = 0
+}
+
+@derive(Eq)
+pub struct Account {
+    pub id: str
+    pub name: str
+    pub session_id: str
+    pub characters: Vec<Character>
+    pub preferences: Map<str, Preference>
+    pub credentials: Option<Credentials>
+}
+
+@derive(Eq)
+pub struct Program {
+    pub name: str
+    pub path: str
+    pub arguments: str
+}
+
+@derive(Copy, Eq)
+pub enum Theme {
+    RuneLite
+    System
+    Light
+    Dark
+}
+
+@derive(Copy, Eq)
+pub enum Sort {
+    Jagex
+    Played
+}
+
+@derive(Eq)
+pub struct Settings {
+    pub default_client: str
+    pub custom: Vec<Program>
+    pub options: Map<str, str>
+    pub theme: Theme
+    pub use_game_font: bool
+    pub check_updates: bool
+    pub use_tray: bool
+    pub warn_membership: bool
+    pub sort: Sort
+    pub gap: i32
+    pub keep_placement: bool
+    pub use_hotkeys: bool
+    pub show_levels: bool
+}
+
+@derive(Copy, Eq)
+pub enum CommandKind {
+    Open
+    Play
+    PlayGroup
+}
+
+@derive(Eq)
+pub struct Command {
+    pub kind: CommandKind
+    pub target: Option<str>
+}
+
+@derive(Copy, Eq)
+pub struct Levels {
+    pub total: i32
+    pub combat: Option<i32>
+}
+
+@derive(Eq)
+pub struct Release {
+    pub major: u32
+    pub minor: u32
+    pub patch: u32
+    pub page: str
+}
+
+@derive(Eq)
+pub struct PlayError {
+    pub message: str
+}
+
+@derive(Eq)
+pub struct AuthError {
+    pub message: str
+}
+
+@derive(Eq)
+pub struct JagexError {
+    pub message: str
+    pub status: u16
+}
+
+@derive(Eq)
+pub struct BackupError {
+    pub message: str
+}
+
+pub fn Preference.empty() -> Preference {
+    Preference {
+        choice: .None
+        nickname: .None
+        options: .None
+        hidden: false
+        played_unix: .None
+        groups: []
+        note: .None
+        placement: .None
+        playtime: []
+    }
+}
+
+pub fn JagexError.rejected(e: JagexError) -> bool {
+    e.status == 401 || e.status == 403
+}

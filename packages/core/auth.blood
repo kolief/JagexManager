@@ -1,0 +1,403 @@
+namespace jm.core
+
+pub const AUTH_ORIGIN: str = "https://account.jagex.com"
+pub const LAUNCHER_CLIENT_ID: str = "com_jagex_auth_desktop_launcher"
+pub const CONSENT_CLIENT_ID: str = "1fddee4e-b100-4f4e-b2b0-097f9088f9d2"
+pub const LAUNCHER_REDIRECT: str = "https://secure.runescape.com/m=weblogin/launcher-redirect"
+pub const CONSENT_REDIRECT: str = "http://localhost"
+
+priv const LAUNCHER_SCHEME: str = "jagex:"
+
+pub fn auth_mismatch() -> AuthError {
+    AuthError { message: "The sign-in response did not match this request. Please try again." }
+}
+
+pub fn auth_incomplete() -> AuthError {
+    AuthError { message: "Jagex did not return the expected sign-in details." }
+}
+
+pub fn secret_create(byte_len: u64) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let raw = std.sys.Random.bytes(byte_len) catch { std.os.Errno { code } => fail std.sys.io_of(code, "random") }
+    base64url_encode(raw.view_of())
+}
+
+@derive(Eq)
+pub struct Pkce {
+    pub verifier: str
+    pub challenge: str
+}
+
+pub fn Pkce.from(verifier: str) -> Pkce {
+    let input = std.bytes.of_str(verifier)
+    let digest: [u8; 32] = std.crypto.sha256(input.view_of())
+    let buf = Vec.with_capacity<u8>(32)
+    for i in 0..32 {
+        buf.push(digest[i])
+    }
+    Pkce {
+        verifier: verifier.clone()
+        challenge: base64url_encode(buf.view_of())
+    }
+}
+
+pub fn Pkce.create() -> Pkce needs { std.sys.Random } fails { std.sys.IoError } {
+    let verifier = secret_create(32)?
+    Pkce.from(verifier)
+}
+
+priv fn is_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '~'
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some((b - 'A') + 10)
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some((b - 'a') + 10)
+    }
+    .None
+}
+
+pub fn percent_encode(s: str) -> str {
+    let n: u64 = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b: u8 = s.byte(i)
+        if is_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(HEX.byte((b >> 4).to_u64()))
+            out.push_byte(HEX.byte((b & 15).to_u64()))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn percent_decode_impl(s: str, plus_as_space: bool) -> str {
+    let n: u64 = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = s.byte(i)
+        if plus_as_space && b == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else if b == '%' && i + 2 < n {
+            let h1 = hex_val(s.byte(i + 1))
+            let h2 = hex_val(s.byte(i + 2))
+            if h1 is .Some(hi) && h2 is .Some(lo) {
+                out.push_byte((hi << 4) | lo)
+                i += 3
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn percent_decode(s: str) -> str {
+    percent_decode_impl(s, false)
+}
+
+priv fn auth_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn auth_ascii_lower(s: str) -> str {
+    let n: u64 = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(auth_ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn auth_starts_with_ignore_case(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if auth_ascii_lower_byte(s.byte(i)) != auth_ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv struct UrlParts {
+    scheme: str
+    authority: str
+    path: str
+    query: str
+    fragment: str
+    user: bool
+}
+
+priv fn strip_default_port(scheme: str, authority: str) -> str {
+    if scheme == "http" && authority.ends_with(":80") {
+        return authority[0..(authority.len() - 3)].clone()
+    }
+    if scheme == "https" && authority.ends_with(":443") {
+        return authority[0..(authority.len() - 4)].clone()
+    }
+    authority.clone()
+}
+
+priv fn clean_path(raw: str) -> str {
+    let plain = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == '%' && i + 2 < raw.len() {
+            let high = hex_val(raw.byte(i + 1))
+            let low = hex_val(raw.byte(i + 2))
+            if high is .Some(h) && low is .Some(l) {
+                let decoded: u8 = (h << 4) | l
+                if is_unreserved(decoded) {
+                    plain.push_byte(decoded)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        plain.push_byte(if b == 92 { '/' } else { b })
+        i += 1
+    }
+    let text: str = std.text.from_utf8_lossy(plain.view_of())
+    let kept: Vec<str> = []
+    let parts = text.split("/")
+    for at in 1..parts.len() {
+        let last: bool = at + 1 == parts.len()
+        if parts[at] == ".." {
+            let _ = kept.try_pop()
+            if last {
+                kept.push("")
+            }
+        } else if parts[at] == "." {
+            if last {
+                kept.push("")
+            }
+        } else {
+            kept.push(parts[at].clone())
+        }
+    }
+    "/${std.text.join(kept, "/")}"
+}
+
+priv fn parse_url_parts(raw_url: str) -> Option<UrlParts> {
+    let url: str = trim_text(raw_url)
+    let sep = url.find("://") catch { NotFound { .. } => return .None }
+    if sep == 0 {
+        return .None
+    }
+    let scheme = auth_ascii_lower(url[0..sep].clone())
+    let rest_start: u64 = sep + 3
+    let n: u64 = url.len()
+
+    let frag_pos: u64 = n
+    let i: u64 = rest_start
+    while i < n {
+        if url.byte(i) == '#' {
+            frag_pos = i
+            break
+        }
+        i += 1
+    }
+    let fragment = if frag_pos < n { url[(frag_pos + 1)..n].clone() } else { "" }
+
+    let query_pos: u64 = frag_pos
+    i = rest_start
+    while i < frag_pos {
+        if url.byte(i) == '?' {
+            query_pos = i
+            break
+        }
+        i += 1
+    }
+    let query = if query_pos < frag_pos { url[(query_pos + 1)..frag_pos].clone() } else { "" }
+
+    let path_pos: u64 = query_pos
+    i = rest_start
+    while i < query_pos {
+        if url.byte(i) == '/' || url.byte(i) == 92 {
+            path_pos = i
+            break
+        }
+        i += 1
+    }
+    let raw_auth = url[rest_start..path_pos].clone()
+    let at_sign = try raw_auth.rfind("@")
+    let user = at_sign.is_ok()
+    if at_sign is .Ok(pos) {
+        raw_auth = raw_auth[(pos + 1)..raw_auth.len()].clone()
+    }
+    if raw_auth.is_empty() {
+        return .None
+    }
+    let authority = strip_default_port(scheme, auth_ascii_lower(raw_auth))
+    let path = if path_pos < query_pos { clean_path(url[path_pos..query_pos].clone()) } else { "/" }
+
+    .Some(UrlParts {
+        scheme: scheme
+        authority: authority
+        path: path
+        query: query
+        fragment: fragment
+        user: user
+    })
+}
+
+priv fn is_page(url: str, page: str) -> bool {
+    let .Some(actual) = parse_url_parts(url) else { return false }
+    let .Some(expected) = parse_url_parts(page) else { return false }
+    actual.scheme == expected.scheme
+        && actual.authority == expected.authority
+        && actual.path == expected.path
+}
+
+priv fn parse_query_params(raw: str) -> Map<str, str> {
+    let map: Map<str, str> = Map.new()
+    for pair in raw.split("&") {
+        let eq = try pair.find("=")
+        if eq is .Ok(pos) {
+            let key = auth_ascii_lower(percent_decode_impl(pair[0..pos].clone(), true))
+            let value = percent_decode_impl(pair[(pos + 1)..pair.len()].clone(), true)
+            match map.lookup(key) {
+                .Some(earlier) => map.insert(move key, "$earlier,$value")
+                .None => map.insert(move key, move value)
+            }
+        }
+    }
+    map
+}
+
+priv fn drop_mark(raw: str) -> str {
+    if raw.starts_with("?") { raw[1..raw.len()].clone() } else { raw.clone() }
+}
+
+priv fn append_param(mut out: str, first: bool, key: str, value: str) {
+    if !first {
+        out.push("&")
+    }
+    out.push(key)
+    out.push("=")
+    out.push(percent_encode(value))
+}
+
+pub fn auth_login_url(state: str, challenge: str) -> str {
+    let url: str = "${AUTH_ORIGIN}/oauth2/auth?"
+    append_param(mut url, true, "auth_method", "")
+    append_param(mut url, false, "login_type", "")
+    append_param(mut url, false, "flow", "launcher")
+    append_param(mut url, false, "response_type", "code")
+    append_param(mut url, false, "client_id", LAUNCHER_CLIENT_ID)
+    append_param(mut url, false, "redirect_uri", LAUNCHER_REDIRECT)
+    append_param(mut url, false, "code_challenge", challenge)
+    append_param(mut url, false, "code_challenge_method", "S256")
+    append_param(mut url, false, "prompt", "login")
+    append_param(mut url, false, "scope", "openid offline gamesso.token.create user.profile.read")
+    append_param(mut url, false, "state", state)
+    url
+}
+
+pub fn auth_consent_url(id_token: str, nonce: str, state: str) -> str {
+    let url: str = "${AUTH_ORIGIN}/oauth2/auth?"
+    append_param(mut url, true, "id_token_hint", id_token)
+    append_param(mut url, false, "nonce", nonce)
+    append_param(mut url, false, "prompt", "consent")
+    append_param(mut url, false, "redirect_uri", CONSENT_REDIRECT)
+    append_param(mut url, false, "response_type", "id_token code")
+    append_param(mut url, false, "state", state)
+    append_param(mut url, false, "client_id", CONSENT_CLIENT_ID)
+    append_param(mut url, false, "scope", "openid offline")
+    url
+}
+
+pub fn auth_is_code_redirect(url: str) -> bool {
+    auth_starts_with_ignore_case(url, LAUNCHER_SCHEME) || is_page(url, LAUNCHER_REDIRECT)
+}
+
+pub fn auth_is_token_redirect(url: str) -> bool {
+    is_page(url, CONSENT_REDIRECT)
+}
+
+priv fn sanitize_error_code(error: str) -> str {
+    let n: u64 = error.len()
+    if n == 0 || n > 40 {
+        return "unknown_error"
+    }
+    for i in 0..n {
+        let b: u8 = error.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || b == '_'
+        if !ok {
+            return "unknown_error"
+        }
+    }
+    error.clone()
+}
+
+priv fn auth_read_param(values: Map<str, str>, name: str, expected_state: str) -> str fails { AuthError } {
+    let actual_state = values.lookup("state")
+    if actual_state != .Some(expected_state.clone()) {
+        fail auth_mismatch()
+    }
+    if values.lookup("error") is .Some(err) {
+        let code = sanitize_error_code(err)
+        fail AuthError { message: "Jagex refused the sign-in ($code)." }
+    }
+    let .Some(val) = values.lookup(name) else { fail auth_incomplete() }
+    if val.is_empty() {
+        fail auth_incomplete()
+    }
+    val
+}
+
+pub fn auth_read_code(url: str, expected_state: str) -> str fails { AuthError } {
+    let values = if auth_starts_with_ignore_case(url, LAUNCHER_SCHEME) {
+        let raw = url[LAUNCHER_SCHEME.len()..url.len()].clone().replace(",", "&")
+        parse_query_params(drop_mark(raw))
+    } else {
+        let .Some(parts) = parse_url_parts(url) else { fail auth_mismatch() }
+        parse_query_params(parts.query)
+    }
+    auth_read_param(values, "code", expected_state)?
+}
+
+pub fn auth_read_id_token(url: str, expected_state: str, expected_nonce: str) -> str fails { AuthError } {
+    let .Some(parts) = parse_url_parts(url) else { fail auth_mismatch() }
+    let fragment = parts.fragment.clone()
+    while fragment.starts_with("#") {
+        fragment = fragment[1..fragment.len()].clone()
+    }
+    let values = parse_query_params(drop_mark(fragment))
+    let query_values = parse_query_params(parts.query)
+    if query_values.contains("error") {
+        values = query_values
+    }
+    let token = auth_read_param(values, "id_token", expected_state)?
+    let actual_nonce = jwt_claim(token, "nonce")?
+    if actual_nonce != .Some(expected_nonce.clone()) {
+        fail auth_mismatch()
+    }
+    token
+}

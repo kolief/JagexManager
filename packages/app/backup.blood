@@ -1,0 +1,95 @@
+namespace jm.app
+
+priv const BACKUP_KIND: str = "JagexManager backup (*.json)"
+priv const CHANGES_SHOWN: u64 = 10
+
+pub fn file_name(path: str) -> str {
+    let parts = path.replace("/", "\\").split("\\")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn App.export(mut a: App) needs { Host } {
+    let .Some(path) = jm.win32.save_file_dialog(a.hwnd, "Export settings", BACKUP_KIND, "json", "JagexManager backup.json") else { return }
+    let text = jm.core.backup_write(a.settings, a.roster.to_accounts())
+    let error: Option<str> = try {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        .None
+    } catch {
+        std.sys.IoError { path: at, kind } => .Some(jm.win32.io_text(std.sys.IoError { path: at, kind }))
+    }
+    a.say(error ?? "Exported your settings to ${file_name(path)}. Sign-ins are not in it.")
+}
+
+pub fn App.import(mut a: App) needs { Host } {
+    let .Some(path) = jm.win32.open_file_dialog(a.hwnd, "Import settings", BACKUP_KIND, "json") else { return }
+    let error: Option<str> = .None
+    let loaded: Option<jm.core.BackupData> = try {
+        .Some(jm.core.backup_load(path, a.known)?)
+    } catch {
+        jm.core.BackupError { message } => {
+            error = .Some(message)
+            .None
+        }
+        std.sys.IoError { path: at, kind } => {
+            error = .Some(jm.win32.io_text(std.sys.IoError { path: at, kind }))
+            .None
+        }
+    }
+    if error is .Some(text) { a.say(text) }
+    let .Some(backup) = move loaded else { return }
+    let question = "Replace your settings and character choices with the ones in this file?\n\nOnly import a file you made yourself: it can change which programs Play starts and the options they start with."
+    let changes = a.changes(backup)
+    let count = changes.len()
+    if count > 0 {
+        let shown: Vec<str> = []
+        for i in 0..std.num.min(count, CHANGES_SHOWN) { shown.push(changes[i].clone()) }
+        if count > CHANGES_SHOWN { shown.push("and ${count - CHANGES_SHOWN} more") }
+        question = "$question\n\nIt sets these clients and launch options:\n${std.text.join(shown, "\n")}"
+    }
+    if !a.confirm(question, "Import settings") { return }
+    a.change(backup.settings.clone())
+    let font = if backup.settings.use_game_font && !a.settings.use_game_font { " $FONT_MISSING" } else { "" }
+    let applied = a.roster.import(backup.characters)
+    let saved = applied == 0 || a.save()
+    if !saved { return }
+    if a.roster.prune(a.settings.names(a.known)) && !a.save() { return }
+    let missing = backup.characters.len() - applied
+    a.say("${match missing {
+        0 => "Imported your settings."
+        1 => "Imported your settings. 1 character in the file is not here yet, so sign in to its account and import again."
+        _ => "Imported your settings. $missing characters in the file are not here yet, so sign in to their accounts and import again."
+    }}$font")
+}
+
+pub fn App.changes(a: App, backup: jm.core.BackupData) -> Vec<str> {
+    let out: Vec<str> = []
+    let next = backup.settings.clone()
+    let usual = next.find_program(a.known, .None, .None).name
+    if usual != a.settings.find_program(a.known, .None, .None).name { out.push("Play starts $usual unless a character has its own client") }
+    let offered = next.names(a.known)
+    backup.characters.for_each { id, pref =>
+        if a.character(id) is .Some(row) && pref.choice is .Some(choice) {
+            if offered.contains(choice) && row.choice != .Some(choice.clone()) { out.push("${row.name} plays in $choice") }
+        }
+    }
+    for p in next.custom {
+        let same = false
+        let known = false
+        for own in a.settings.custom {
+            if own.name == p.name {
+                known = true
+                if own.path == p.path { same = true }
+            }
+        }
+        if !same { out.push(if known { "Client ${p.name} changes to ${p.path}" } else { "New client ${p.name}: ${p.path}" }) }
+    }
+    next.options.for_each { name, text =>
+        if a.settings.options.lookup(name) != .Some(text.clone()) { out.push("$name: $text") }
+    }
+    backup.characters.for_each { id, pref =>
+        if a.character(id) is .Some(row) && pref.options is .Some(options) {
+            if row.options != .Some(options.clone()) { out.push("${row.name}: $options") }
+        }
+    }
+    out
+}

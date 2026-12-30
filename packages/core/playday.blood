@@ -1,0 +1,139 @@
+namespace jm.core
+
+priv const PLAYDAY_KEPT: i64 = 7
+priv const DAY_SECONDS: i64 = 86400
+
+priv fn pd_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+priv fn pd_floor_mod(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 { r + b } else { r }
+}
+
+priv fn pd_days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let y = year.to_i64() - (if month <= 2 { 1 } else { 0 })
+    let era = pd_floor_div(y, 400)
+    let yoe = y - era * 400
+    let m = month.to_i64()
+    let d = day.to_i64()
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+@derive(Copy, Eq)
+priv struct PdCivilDate {
+    year: i32
+    month: u8
+    day: u8
+}
+
+priv fn pd_civil_from_days(z: i64) -> PdCivilDate {
+    let z2 = z + 719468
+    let era = pd_floor_div(z2, 146097)
+    let doe = z2 - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let final_y = y + (if m <= 2 { 1 } else { 0 })
+    PdCivilDate {
+        year: final_y.to_i32()
+        month: m.to_u8()
+        day: d.to_u8()
+    }
+}
+
+pub fn playday_add(days: Vec<PlayDay>, from_unix: i64, to_unix: i64, tz_offset_secs: i64) -> Vec<PlayDay> {
+    playday_record(days, from_unix, to_unix, Zone.fixed(tz_offset_secs))
+}
+
+pub fn playday_record(days: Vec<PlayDay>, from_unix: i64, to_unix: i64, zone: Zone) -> Vec<PlayDay> {
+    let totals = Map.new<i64, i64>()
+    for d in days {
+        let day_num = pd_days_from_civil(d.year, d.month, d.day)
+        totals.insert(day_num, (totals.lookup(day_num) ?? 0) + d.seconds.to_i64())
+    }
+
+    let start = from_unix
+    while start < to_unix {
+        let day_num = zone.day(start)
+        let midnight = zone.midnight(day_num + 1)
+        let stop = if to_unix < midnight { to_unix } else { midnight }
+        if stop <= start {
+            break
+        }
+        let total = (totals.lookup(day_num) ?? 0) + (stop - start)
+        totals.insert(day_num, if total > DAY_SECONDS { DAY_SECONDS } else { total })
+        start = stop
+    }
+
+    let oldest = zone.day(to_unix) + 1 - PLAYDAY_KEPT
+
+    let keys: Vec<i64> = []
+    let kv = totals.keys_view()
+    for i in 0..kv.len() {
+        let k = kv[i]
+        let v = totals.lookup(k) ?? 0
+        if k >= oldest && v > 0 {
+            keys.push(k)
+        }
+    }
+    keys.sort()
+
+    let out: Vec<PlayDay> = []
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let secs = totals.lookup(k) ?? 0
+        let c = pd_civil_from_days(k)
+        out.push(PlayDay {
+            year: c.year
+            month: c.month
+            day: c.day
+            seconds: secs.to_i32()
+        })
+    }
+    out
+}
+
+pub fn playday_week_seconds(days: Vec<PlayDay>, today_year: i32, today_month: u8, today_day: u8, first_day_of_week: u8) -> i64 {
+    let today_num = pd_days_from_civil(today_year, today_month, today_day)
+    let dow = pd_floor_mod(today_num + 4, 7)
+    let first = pd_floor_mod(first_day_of_week.to_i64(), 7)
+    let offset = pd_floor_mod(dow - first + 7, 7)
+    let start_num = today_num - offset
+
+    let total: i64 = 0
+    for i in 0..days.len() {
+        let d = days[i]
+        let d_num = pd_days_from_civil(d.year, d.month, d.day)
+        if d_num >= start_num && d_num <= today_num {
+            total += d.seconds.to_i64()
+        }
+    }
+    total
+}
+
+pub fn playday_format(seconds: i64) -> Option<str> {
+    if seconds < 60 {
+        return .None
+    }
+    let total_mins = seconds / 60
+    if total_mins < 60 {
+        return .Some("${total_mins}m")
+    }
+    let hours = total_mins / 60
+    let mins = total_mins % 60
+    if mins == 0 {
+        .Some("${hours}h")
+    } else {
+        .Some("${hours}h ${mins}m")
+    }
+}

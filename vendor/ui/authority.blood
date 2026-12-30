@@ -1,0 +1,66 @@
+namespace ui
+
+@budget(max_heap_allocs: 0)
+pub fn Scene.release_unmounted<Msg>(mut w: Scene<Msg>) -> bool {
+    let changed = false
+    if w.eph.grip is .Some(held) && ui.authority.admit(w.authority, held) is .None {
+        if w.eph.press_to(ui.Id.none()) { changed = true }
+    }
+    if w.eph.drag is .Some(dg) && !ui.engine.drag_grip_live(w.authority, w.members, dg) {
+        if w.eph.grip is .Some(g) && g.target.owner == dg.owner
+            && g.target.window == dg.window && g.target.epoch == dg.epoch {
+            if w.eph.press_to(ui.Id.none()) { changed = true }
+        } else {
+            w.eph.drag = .None
+        }
+    }
+    if w.eph.input_grip is .Some(ig) && !ui.engine.input_grip_live(w.authority, w.members, ig) {
+        w.eph.input_grip = .None
+        w.input_down_passed.clear()
+    }
+    if w.eph.input_hover is .Some(ih) && !ui.engine.input_owner_live(w.authority, w.members, ih) {
+        w.eph.input_hover = .None
+    }
+    let n = w.eph.input_ancestors.len()
+    while n > 0 {
+        n -= 1
+        if !ui.engine.input_owner_live(w.authority, w.members, w.eph.input_ancestors[n]) {
+            let _ = w.eph.input_ancestors.try_remove(n)
+        }
+    }
+    if w.eph.input_focused is .Some(ifo) && !ui.engine.input_owner_live(w.authority, w.members, ifo) {
+        w.eph.input_focused = .None
+        w.eph.input_focused_rect = ui.Rect.zero()
+    }
+    if !w.eph.hover.is_none() && w.control(w.eph.hover) is .None {
+        if w.eph.hover_to(ui.Id.none()) { changed = true }
+    }
+    let id = w.eph.focus
+    if id.is_none() { return changed }
+
+    let lost = ui.authority.lookup(w.latch.routes(), id.bits) is .Some(p)
+        && ui.authority.admit(w.authority, p) is .None
+        && !(p.stamp.rev <= w.image_boundary && w.eph.focus_owner == .Some(p.target.owner))
+
+    let live = w.authority.right(id.bits)
+    let retired = !(live is .Some(r) && r.enabled && r.target.action != ui.engine.Action.Secondary.to_u32())
+    let replaced = live is .Some(r) && w.eph.focus_owner is .Some(o)
+        && o.key == id.bits && o != r.target.owner
+    if lost || retired || replaced {
+        ui.engine.clear_focus_state(mut w.eph)
+        return true
+    }
+    if live is .Some(r) { w.eph.focus_owner = .Some(r.target.owner) }
+    changed
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Scene.release_occluded<Msg>(mut w: Scene<Msg>) -> bool {
+    ui.engine.release_occluded_focus(w.slab.v.decl, w.slab.shown, mut w.eph)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Scene.release_stale<Msg>(mut w: Scene<Msg>) {
+    let _ = w.release_unmounted()
+    let _ = w.release_occluded()
+}

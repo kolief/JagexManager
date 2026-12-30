@@ -1,0 +1,485 @@
+namespace ui.engine
+
+const MAX_MEASURE_ENTRIES: u64 = 1024u64
+
+const MAX_MEASURE_BYTES: u64 = 65536u64
+
+const MAX_MEASURE_SINGLE_STR: u64 = 4096u64
+
+const MAX_MEASURE_PENDING: u64 = 256u64
+
+const MAX_MEASURE_PENDING_BYTES: u64 = 65536u64
+
+const MAX_MEASURE_PASSES: u8 = 4u8
+
+priv const NO_MEASURE_SLOT: u32 = std.u32.MAX
+
+priv const DEFAULT_MEASURE_FALLBACK: f32 = 7.8
+
+service MeasureTextHost {
+    fn measure(handle: u64, text: [u8], size_pt: f32, face: u32) -> f32
+}
+
+priv fn measure_host_text(handle: u64, text: [u8], size_pt: f32, face: u32) -> f32 needs { ui.WindowHost } {
+    let empty: [u8] = text[0u64..0u64]
+    ui.WindowHost.measure_text(handle, text, size_pt, face.to_u64(), empty)
+}
+
+layer LiveMeasureTextHost: MeasureTextHost needs { ui.WindowHost } {
+    fn measure(handle: u64, text: [u8], size_pt: f32, face: u32) -> f32 {
+        measure_host_text(handle, text, size_pt, face)
+    }
+}
+
+@derive(Copy)
+priv struct MeasureEntry {
+    hash: u64
+    off: u32
+    len: u32
+    size_bits: u32
+    width: f32
+    last_frame: u32
+    face: u32
+}
+
+@derive(Copy)
+priv struct MeasurePending {
+    hash: u64
+    off: u32
+    len: u32
+    size_pt: f32
+    sc: f32
+    face: u32
+}
+
+struct TextMeasureCache {
+    handle: u64 = 0u64
+    fontset_rev: u64 = 0u64
+    fallback_adv: f32 = DEFAULT_MEASURE_FALLBACK
+    font_epoch: u64 = 0u64
+    fill_rev: u64 = 0u64
+    drop_rev: u64 = 0u64
+    seq: u64 = 0u64
+    frame_id: u32 = 1u32
+    priv entries: Vec<MeasureEntry> = []
+    priv buckets: Vec<u32> = []
+    priv bytes: Vec<u8> = []
+    priv pending: Vec<MeasurePending> = []
+    priv pending_buckets: Vec<u32> = []
+    priv pending_bytes: Vec<u8> = []
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn TextMeasureCache.empty() -> TextMeasureCache {
+    TextMeasureCache {}
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn measure_key_hash(size_bits: u32, face: u32, text: [u8]) -> u64 {
+    let meta: u64 = size_bits.to_u64() | (face.to_u64() << 32u64) | (text.len() << 51u64)
+    std.hash.mix64(std.hash.fnv1a_from(std.hash.FNV_BASIS, text) ^ std.hash.mix64(meta))
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn bump_seq(mut c: TextMeasureCache) {
+    let next = c.seq.wrapping_add(1u64)
+    c.seq = if next == 0u64 { 1u64 } else { next }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn bucket_insert(mut buckets: Vec<u32>, hash: u64, slot: u32) {
+    let mask = buckets.len() - 1u64
+    let b = hash & mask
+    while buckets[b] != NO_MEASURE_SLOT {
+        b = (b + 1u64) & mask
+    }
+    buckets[b] = slot
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_entry(
+    entries: Vec<MeasureEntry>,
+    buckets: Vec<u32>,
+    bytes: Vec<u8>,
+    hash: u64,
+    size_bits: u32,
+    face: u32,
+    text: [u8],
+) -> Option<u64> {
+    if buckets.len() == 0u64 { return .None }
+    let mask = buckets.len() - 1u64
+    let n = text.len()
+    let b = hash & mask
+    while buckets[b] != NO_MEASURE_SLOT {
+        let i = buckets[b].to_u64()
+        let e = entries[i]
+        if e.hash == hash && e.size_bits == size_bits && e.face == face && e.len.to_u64() == n {
+            let off = e.off.to_u64()
+            let all: [u8] = bytes.view_of()
+            if std.bytes.eq(all[off..off + n], text) { return .Some(i) }
+        }
+        b = (b + 1u64) & mask
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn has_pending_key(
+    pending: Vec<MeasurePending>,
+    buckets: Vec<u32>,
+    bytes: Vec<u8>,
+    hash: u64,
+    size_bits: u32,
+    face: u32,
+    text: [u8],
+) -> bool {
+    if buckets.len() == 0u64 { return false }
+    let mask = buckets.len() - 1u64
+    let n = text.len()
+    let b = hash & mask
+    while buckets[b] != NO_MEASURE_SLOT {
+        let i = buckets[b].to_u64()
+        let p = pending[i]
+        if p.hash == hash && p.size_pt.to_bits() == size_bits && p.face == face && p.len.to_u64() == n {
+            let off = p.off.to_u64()
+            let all: [u8] = bytes.view_of()
+            if std.bytes.eq(all[off..off + n], text) { return true }
+        }
+        b = (b + 1u64) & mask
+    }
+    false
+}
+
+priv fn ensure_entry_buckets(mut buckets: Vec<u32>, entries: Vec<MeasureEntry>, want_count: u64) {
+    let need = std.u64.saturating_mul(want_count, 2u64)
+    if need <= buckets.len() { return }
+    let size = next_pow2_from(16u64, need)
+    buckets = Vec.filled(size, NO_MEASURE_SLOT)
+    for i in 0u64..entries.len() {
+        bucket_insert(mut buckets, entries[i].hash, i.to_u32())
+    }
+}
+
+priv fn ensure_pending_buckets(mut buckets: Vec<u32>, pending: Vec<MeasurePending>, want_count: u64) {
+    let need = std.u64.saturating_mul(want_count, 2u64)
+    if need <= buckets.len() { return }
+    let size = next_pow2_from(16u64, need)
+    buckets = Vec.filled(size, NO_MEASURE_SLOT)
+    for i in 0u64..pending.len() {
+        bucket_insert(mut buckets, pending[i].hash, i.to_u32())
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clear_buckets(mut buckets: Vec<u32>) {
+    for slot in mut buckets {
+        slot = NO_MEASURE_SLOT
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compact_stale_entries(mut c: TextMeasureCache) {
+    let keep = c.frame_id
+    let write_e: u64 = 0u64
+    let write_b: u64 = 0u64
+    for i in 0u64..c.entries.len() {
+        let e = c.entries[i]
+        if e.last_frame != keep { continue }
+        let elen = e.len.to_u64()
+        let eoff = e.off.to_u64()
+        if write_b != eoff && elen > 0u64 {
+            c.bytes.copy_within(write_b, eoff, elen)
+        }
+        c.entries[write_e] = MeasureEntry { off: write_b.to_u32(), ..e }
+        write_e = write_e + 1u64
+        write_b = write_b + elen
+    }
+    if write_e == c.entries.len() { return }
+    c.entries.truncate(write_e)
+    c.bytes.truncate(write_b)
+    clear_buckets(mut c.buckets)
+    for i in 0u64..write_e {
+        bucket_insert(mut c.buckets, c.entries[i].hash, i.to_u32())
+    }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn TextMeasureCache.pending_len(c: TextMeasureCache) -> u64 {
+    c.pending.len()
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn reset_pending_buffers(mut c: TextMeasureCache) {
+    if c.pending.len() == 0u64 && c.pending_bytes.len() == 0u64 { return }
+    c.pending.clear()
+    c.pending_bytes.clear()
+    clear_buckets(mut c.pending_buckets)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn TextMeasureCache.clear_pending(mut c: TextMeasureCache) {
+    if c.pending.len() == 0u64 && c.pending_bytes.len() == 0u64 { return }
+    if c.pending.len() > 0u64 {
+        c.drop_rev = c.drop_rev.wrapping_add(1u64)
+        bump_seq(mut c)
+    }
+    reset_pending_buffers(mut c)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clear_entries(mut c: TextMeasureCache) {
+    if c.entries.len() == 0u64 && c.bytes.len() == 0u64 { return }
+    c.entries.clear()
+    c.bytes.clear()
+    clear_buckets(mut c.buckets)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn TextMeasureCache.host_differs(c: TextMeasureCache, text: HostText) -> bool {
+    c.handle != text.handle
+        || c.fontset_rev != text.fontset_rev
+        || c.fallback_adv.to_bits() != ui.nonneg_f32(text.fallback_adv).to_bits()
+}
+
+@budget(max_heap_allocs: 0)
+fn TextMeasureCache.sync_host(mut c: TextMeasureCache, text: HostText) {
+    let adv = ui.nonneg_f32(text.fallback_adv)
+    if c.handle == text.handle
+        && c.fontset_rev == text.fontset_rev
+        && c.fallback_adv.to_bits() == adv.to_bits() {
+        return
+    }
+    c.handle = text.handle
+    c.fontset_rev = text.fontset_rev
+    c.fallback_adv = adv
+    clear_entries(mut c)
+    c.clear_pending()
+    c.font_epoch = c.font_epoch.wrapping_add(1u64)
+    bump_seq(mut c)
+}
+
+@budget(max_heap_allocs: 0)
+fn TextMeasureCache.advance_frame(mut c: TextMeasureCache) {
+    if c.entries.len() == 0u64 && c.pending.len() == 0u64 { return }
+    let next = c.frame_id.wrapping_add(1u32)
+    if next == 0u32 {
+        for entry in mut c.entries {
+            entry.last_frame = 0u32
+        }
+        c.frame_id = 1u32
+    } else {
+        c.frame_id = next
+    }
+}
+
+fn TextMeasureCache.lookup_or_queue(
+    mut c: TextMeasureCache,
+    text: [u8],
+    size_pt: f32,
+    sc: f32,
+    slot: u8,
+    features: u32 = 0u32,
+) -> (f32, bool) {
+    let face = slot.to_u32() | (features << 8u32)
+    let n = text.len()
+    if c.handle == 0u64 || n > MAX_MEASURE_SINGLE_STR {
+        return (host_fallback_width(c.fallback_adv, sc, text, face), false)
+    }
+    let size_bits = size_pt.to_bits()
+    let hash = measure_key_hash(size_bits, face, text)
+    if find_entry(c.entries, c.buckets, c.bytes, hash, size_bits, face, text) is .Some(i) {
+        c.entries[i].last_frame = c.frame_id
+        return (c.entries[i].width, false)
+    }
+    let fb = host_fallback_width(c.fallback_adv, sc, text, face)
+    if c.pending.len() < MAX_MEASURE_PENDING
+        && c.pending_bytes.len() + n <= MAX_MEASURE_PENDING_BYTES
+        && !has_pending_key(c.pending, c.pending_buckets, c.pending_bytes, hash, size_bits, face, text) {
+        let slot = c.pending.len()
+        ensure_pending_buckets(mut c.pending_buckets, c.pending, slot + 1u64)
+        let off = c.pending_bytes.len().to_u32()
+        c.pending_bytes.push_bytes(text)
+        c.pending.push(MeasurePending { hash, off, len: n.to_u32(), size_pt, sc, face })
+        bucket_insert(mut c.pending_buckets, hash, slot.to_u32())
+        bump_seq(mut c)
+    }
+    (fb, true)
+}
+
+priv fn insert_resolved(
+    mut entries: Vec<MeasureEntry>,
+    mut buckets: Vec<u32>,
+    mut bytes: Vec<u8>,
+    hash: u64,
+    size_bits: u32,
+    face: u32,
+    frame_id: u32,
+    width: f32,
+    text: [u8],
+) -> bool {
+    if find_entry(entries, buckets, bytes, hash, size_bits, face, text) is .Some(_) {
+        return false
+    }
+    let slot = entries.len()
+    ensure_entry_buckets(mut buckets, entries, slot + 1u64)
+    let off = bytes.len().to_u32()
+    bytes.push_bytes(text)
+    entries.push(MeasureEntry {
+        hash
+        off
+        len: text.len().to_u32()
+        size_bits
+        width
+        last_frame: frame_id
+        face
+    })
+    bucket_insert(mut buckets, hash, slot.to_u32())
+    true
+}
+
+fn TextMeasureCache.resolve_pending(mut c: TextMeasureCache) -> u64 needs { MeasureTextHost } {
+    let pn = c.pending.len()
+    if pn == 0u64 { return 0u64 }
+    let handle = c.handle
+    if handle == 0u64 {
+        c.clear_pending()
+        return 0u64
+    }
+    let inserted: u64 = 0u64
+    let compacted = false
+    let skipped = false
+    for i in 0u64..pn {
+        let p = c.pending[i]
+        let plen = p.len.to_u64()
+        if c.entries.len() >= MAX_MEASURE_ENTRIES || c.bytes.len() + plen > MAX_MEASURE_BYTES {
+            if !compacted {
+                compact_stale_entries(mut c)
+                compacted = true
+            }
+            if c.entries.len() >= MAX_MEASURE_ENTRIES || c.bytes.len() + plen > MAX_MEASURE_BYTES {
+                skipped = true
+                continue
+            }
+        }
+        let lo = p.off.to_u64()
+        let hi = lo + plen
+        let w: f32 = {
+            let all: [u8] = c.pending_bytes.view_of()
+            let sub: [u8] = all[lo..hi]
+            let raw = MeasureTextHost.measure(handle, sub, p.size_pt, p.face)
+            if std.f32.is_finite(raw) && raw > 0.0 {
+                ui.nonneg_f32(raw)
+            } else {
+                host_fallback_width(c.fallback_adv, p.sc, sub, p.face)
+            }
+        }
+        let added = {
+            let all: [u8] = c.pending_bytes.view_of()
+            insert_resolved(
+                mut c.entries,
+                mut c.buckets,
+                mut c.bytes,
+                p.hash,
+                p.size_pt.to_bits(),
+                p.face,
+                c.frame_id,
+                w,
+                all[lo..hi],
+            )
+        }
+        if added { inserted = inserted + 1u64 }
+    }
+    reset_pending_buffers(mut c)
+    if inserted > 0u64 {
+        c.fill_rev = c.fill_rev.wrapping_add(1u64)
+        bump_seq(mut c)
+    }
+    if skipped {
+        c.drop_rev = c.drop_rev.wrapping_add(1u64)
+        bump_seq(mut c)
+    }
+    inserted
+}
+
+namespace ui
+
+@budget(max_heap_allocs: 0)
+fn prepare_headless_measure<Msg>(mut w: ui.Scene<Msg>) {
+    let text = ui.engine.HostText.headless()
+    if w.staged {
+        w.draft.take_measure(mut w.slab.v)
+        w.draft.sync_measure_host(text)
+        w.draft.clear_pending_measure()
+        if w.draft.measure_stale() { w.note_measure_stale() }
+    } else {
+        w.slab.v.take_measure(mut w.draft)
+        w.slab.v.sync_measure_host(text)
+        w.slab.v.clear_pending_measure()
+        if w.slab.v.measure_stale() { w.note_measure_stale() }
+    }
+}
+
+fn prepare_host_measure<Msg>(mut w: ui.Scene<Msg>, text: ui.engine.HostText) needs { ui.engine.MeasureTextHost } {
+    if w.staged {
+        w.draft.take_measure(mut w.slab.v)
+        w.draft.sync_measure_host(text)
+        if w.draft.has_pending_measure() {
+            let _ = w.draft.resolve_pending_measure()
+        }
+        if w.draft.measure_stale() { w.note_measure_stale() }
+    } else {
+        w.slab.v.take_measure(mut w.draft)
+        w.slab.v.sync_measure_host(text)
+        if w.slab.v.has_pending_measure() {
+            let _ = w.slab.v.resolve_pending_measure()
+        }
+        if w.slab.v.measure_stale() { w.note_measure_stale() }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Scene.keep_text_widths<Msg>(mut w: ui.Scene<Msg>) {
+    w.slab.v.take_measure(mut w.draft)
+}
+
+fn prepare_host_measure_window<Msg>(mut w: ui.Scene<Msg>, text: ui.engine.HostText) needs { ui.WindowHost } {
+    provide { ui.engine.LiveMeasureTextHost } { prepare_host_measure(mut w, text) }
+}
+
+fn finish_or_retry_measure_draw_mode<Msg>(mut v: ui.View<Msg>, pass: u8, preserve_edit: bool) -> bool needs { ui.engine.MeasureTextHost } {
+    if !v.has_pending_measure() { return false }
+    if pass + 1u8 >= ui.engine.MAX_MEASURE_PASSES {
+        v.clear_pending_measure()
+        return false
+    }
+    v.finish_build()
+    if v.resolve_pending_measure() == 0u64 { return false }
+    if preserve_edit {
+        v.retry_begin_preserving_edit()
+    } else {
+        v.retry_begin()
+    }
+    true
+}
+
+fn finish_or_retry_measure_draw<Msg>(mut v: ui.View<Msg>, pass: u8) -> bool needs { ui.engine.MeasureTextHost } {
+    finish_or_retry_measure_draw_mode(mut v, pass, false)
+}
+
+fn finish_or_retry_measure_window<Msg>(mut v: ui.View<Msg>, pass: u8) -> bool needs { ui.WindowHost } {
+    provide { ui.engine.LiveMeasureTextHost } { finish_or_retry_measure_draw(mut v, pass) }
+}
+
+@budget(max_heap_allocs: 0)
+fn Scene.measure_host_changed<Msg>(w: ui.Scene<Msg>, text: ui.engine.HostText) -> bool {
+    if !w.slab.v.reads_measure { return false }
+    w.slab.v.measure_host_differs(w.draft, text)
+}

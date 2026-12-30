@@ -1,0 +1,250 @@
+namespace ui
+
+@derive(Copy, Eq, Show)
+pub enum CapState {
+    Active
+
+    Reserved
+}
+
+pub const CAP_EXTERNAL_PUMP: u64 = 32768u64
+
+pub const CAP_REDUCE_MOTION: u64 = 65536u64
+
+pub const CAP_FILE_DROP: u64 = 131072u64
+
+pub const CAP_ACTIVE_MASK: u64 = 0x47FFF
+
+pub const CAP_RESERVED_MASK: u64 = 0x38000u64
+
+pub const CAP_ALL_REGISTERED: u64 = 0x7FFFF
+
+pub const CAP_COUNT: u64 = 19
+
+pub const CAP_ACTIVE_COUNT: u64 = 16
+
+pub const CAP_NEXT_FREE_BIT: u8 = 19
+
+@derive(Copy, Eq, Show)
+pub enum HostCap {
+    Tris
+    Icons
+    Glass
+    Haptics
+    Hotkeys
+    ExternalTex
+    ShaderReload
+    UiScale
+    PanelOrigin
+    LayerOverlay
+    ScreenSharePriv
+    DockIcon
+    HideToApp
+    A11y
+    Ime
+    ExternalPump
+    ReduceMotion
+    FileDrop
+    QuadFrost
+}
+
+pub const ALL_HOST_CAPS: [ui.HostCap; 19] = [
+    ui.HostCap.Tris,
+    ui.HostCap.Icons,
+    ui.HostCap.Glass,
+    ui.HostCap.Haptics,
+    ui.HostCap.Hotkeys,
+    ui.HostCap.ExternalTex,
+    ui.HostCap.ShaderReload,
+    ui.HostCap.UiScale,
+    ui.HostCap.PanelOrigin,
+    ui.HostCap.LayerOverlay,
+    ui.HostCap.ScreenSharePriv,
+    ui.HostCap.DockIcon,
+    ui.HostCap.HideToApp,
+    ui.HostCap.A11y,
+    ui.HostCap.Ime,
+    ui.HostCap.ExternalPump,
+    ui.HostCap.ReduceMotion,
+    ui.HostCap.FileDrop,
+    ui.HostCap.QuadFrost,
+]
+
+@budget(max_heap_allocs: 0)
+pub fn HostCap.bit(cap: ui.HostCap) -> u8 {
+    match cap {
+        .Tris => 0u8
+        .Icons => 1u8
+        .Glass => 2u8
+        .Haptics => 3u8
+        .Hotkeys => 4u8
+        .ExternalTex => 5u8
+        .ShaderReload => 6u8
+        .UiScale => 7u8
+        .PanelOrigin => 8u8
+        .LayerOverlay => 9u8
+        .ScreenSharePriv => 10u8
+        .DockIcon => 11u8
+        .HideToApp => 12u8
+        .A11y => 13u8
+        .Ime => 14u8
+        .ExternalPump => 15u8
+        .ReduceMotion => 16u8
+        .FileDrop => 17u8
+        .QuadFrost => 18
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HostCap.mask(cap: ui.HostCap) -> u64 {
+    1u64 << cap.bit().to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HostCap.name(cap: ui.HostCap) -> str {
+    match cap {
+        .Tris => "tris"
+        .Icons => "icons"
+        .Glass => "glass"
+        .Haptics => "haptics"
+        .Hotkeys => "hotkeys"
+        .ExternalTex => "external_tex"
+        .ShaderReload => "shader_reload"
+        .UiScale => "ui_scale"
+        .PanelOrigin => "panel_origin"
+        .LayerOverlay => "layer_overlay"
+        .ScreenSharePriv => "screen_share_priv"
+        .DockIcon => "dock_icon"
+        .HideToApp => "hide_to_app"
+        .A11y => "a11y"
+        .Ime => "ime"
+        .ExternalPump => "external_pump"
+        .ReduceMotion => "reduce_motion"
+        .FileDrop => "file_drop"
+        .QuadFrost => "quad_frost"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HostCap.c_macro(cap: ui.HostCap) -> str {
+    match cap {
+        .Tris => "UI_CAP_TRIS"
+        .Icons => "UI_CAP_ICONS"
+        .Glass => "UI_CAP_GLASS"
+        .Haptics => "UI_CAP_HAPTICS"
+        .Hotkeys => "UI_CAP_HOTKEYS"
+        .ExternalTex => "UI_CAP_EXTERNAL_TEX"
+        .ShaderReload => "UI_CAP_SHADER_RELOAD"
+        .UiScale => "UI_CAP_UI_SCALE"
+        .PanelOrigin => "UI_CAP_PANEL_ORIGIN"
+        .LayerOverlay => "UI_CAP_LAYER_OVERLAY"
+        .ScreenSharePriv => "UI_CAP_SCREEN_SHARE_PRIV"
+        .DockIcon => "UI_CAP_DOCK_ICON"
+        .HideToApp => "UI_CAP_HIDE_TO_APP"
+        .A11y => "UI_CAP_A11Y"
+        .Ime => "UI_CAP_IME"
+        .ExternalPump => "UI_CAP_EXTERNAL_PUMP"
+        .ReduceMotion => "UI_CAP_REDUCE_MOTION"
+        .FileDrop => "UI_CAP_FILE_DROP"
+        .QuadFrost => "UI_CAP_QUAD_FROST"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HostCap.state(cap: ui.HostCap) -> ui.CapState {
+    if cap.is_active() { .Active } else { .Reserved }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HostCap.is_active(cap: ui.HostCap) -> bool {
+    (cap.mask() & ui.CAP_ACTIVE_MASK) != 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HostCap.from_bit(bit: u8) -> Option<ui.HostCap> {
+    let i = bit.to_u64()
+    if i < ui.CAP_COUNT { .Some(ui.ALL_HOST_CAPS[i]) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HostCap.from_mask(mask: u64) -> Option<ui.HostCap> {
+    if mask == 0u64 || (mask & (mask - 1u64)) != 0u64 { return .None }
+    let bit = std.u64.trailing_zeros(mask)
+    if bit < ui.CAP_COUNT { .Some(ui.ALL_HOST_CAPS[bit]) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HostCap.from_name(name: str) -> Option<ui.HostCap> {
+    for cap in ui.ALL_HOST_CAPS {
+        if cap.name() == name { return .Some(cap) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cap_bit_mask(bit: u8) -> Option<u64> {
+    if bit < 64u8 { .Some(1u64 << bit.to_u64()) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cap_find_collision(masks: [u64]) -> Option<u64> {
+    let seen: u64 = 0u64
+    for i in 0u64..masks.len() {
+        let m = masks[i]
+        if m == 0u64 || (m & (m - 1u64)) != 0u64 || (seen & m) != 0u64 {
+            return .Some(i)
+        }
+        seen = seen | m
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cap_masks_disjoint(masks: [u64]) -> bool {
+    ui.cap_find_collision(masks) is .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Capabilities.has_cap(c: ui.Capabilities, cap: ui.HostCap) -> bool {
+    c.has(cap.mask())
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Capabilities.with_cap(c: ui.Capabilities, cap: ui.HostCap) -> ui.Capabilities {
+    ui.Capabilities.from_bits(c.bits | cap.mask())
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Capabilities.without_cap(c: ui.Capabilities, cap: ui.HostCap) -> ui.Capabilities {
+    ui.Capabilities.from_bits(c.bits & (cap.mask() ^ std.u64.MAX))
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Capabilities.union(a: ui.Capabilities, b: ui.Capabilities) -> ui.Capabilities {
+    ui.Capabilities.from_bits(a.bits | b.bits)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Capabilities.intersect(a: ui.Capabilities, b: ui.Capabilities) -> ui.Capabilities {
+    ui.Capabilities.from_bits(a.bits & b.bits)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Capabilities.unknown_bits(c: ui.Capabilities) -> u64 {
+    c.bits & (ui.CAP_ALL_REGISTERED ^ std.u64.MAX)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Capabilities.reserved_bits(c: ui.Capabilities) -> u64 {
+    c.bits & ui.CAP_RESERVED_MASK
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Capabilities.active_only(c: ui.Capabilities) -> ui.Capabilities {
+    ui.Capabilities.from_bits(c.bits & ui.CAP_ACTIVE_MASK)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Capabilities.count(c: ui.Capabilities) -> u64 {
+    std.u64.popcount(c.bits)
+}

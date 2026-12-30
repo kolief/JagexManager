@@ -1,0 +1,197 @@
+namespace jm.app
+
+@derive(Copy, Eq)
+pub enum Tab {
+    Accounts
+    Settings
+}
+
+@derive(Eq)
+pub struct CharacterRow {
+    pub id: str
+    pub name: str
+    pub membership: Option<str> = .None
+    pub membership_note: str = ""
+    pub member: bool = false
+    pub left: Option<str> = .None
+    pub lapsing: bool = false
+    pub detail: Option<str> = .None
+    pub stats: Option<str> = .None
+    pub note: Option<str> = .None
+    pub running: bool = false
+    pub ready: bool = true
+    pub hidden: bool = false
+}
+
+@derive(Eq)
+pub struct AccountCard {
+    pub id: str
+    pub name: str
+    pub summary: str
+    pub expired: bool = false
+    pub rows: Vec<CharacterRow> = []
+    pub hidden_link: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct GroupRow {
+    pub name: str
+    pub detail: str
+}
+
+pub struct Page {
+    pub look: Look
+    pub tab: Tab = .Accounts
+    pub launcher: bool = false
+    pub any: bool = true
+    pub searchable: bool = false
+    pub search: ui.TextField = ui.TextField {}
+    pub lost: Option<str> = .None
+    pub groups: Vec<GroupRow> = []
+    pub cards: Vec<AccountCard> = []
+    pub dragged: Option<str> = .None
+    pub status: Option<str> = .None
+    pub status_action: Option<str> = .None
+    pub update: Option<str> = .None
+    pub client: str = "RuneLite"
+    pub client_status: str = ""
+    pub client_removable: bool = false
+    pub options: ui.TextField = ui.TextField {}
+    pub gap: str = "5 seconds"
+    pub theme: str = "RuneLite"
+    pub font: str = "RuneScape"
+    pub sort: str = "Jagex order"
+    pub autostart: bool = false
+    pub tray: bool = false
+    pub warn: bool = false
+    pub levels: bool = false
+    pub updates: bool = false
+    pub placement: bool = false
+    pub hotkeys: bool = false
+    pub folder: str = ""
+    pub focus: ui.Id = ui.Id.none()
+    pub covered: bool = false
+    pub scroll: ScrollMark = ScrollMark {}
+}
+
+@derive(Copy, Eq)
+pub struct ScrollMark {
+    pub at: f32 = 0.0
+    pub most: f32 = 0.0
+    pub view: f32 = 0.0
+    pub held: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Setting {
+    Autostart
+    Tray
+    Warn
+    Levels
+    Updates
+    Placement
+    Hotkeys
+}
+
+@derive(Copy, Eq)
+pub enum Choice {
+    Client
+    Gap
+    Theme
+    Font
+    Sort
+}
+
+@derive(Copy, Eq)
+pub enum Box {
+    Search
+    Options
+    Answer
+}
+
+pub enum Msg {
+    Show(Tab)
+    OfferWindows(ui.Id)
+    SignIn
+    Find
+    ClearSearch
+    Typed { box: Box, change: ui.FieldChange }
+    PlayGroup(str)
+    OfferGroupOptions { name: str, spot: ui.Id }
+    OfferGroup(str)
+    Drag { id: str, kind: ui.DragKind, y: f32 }
+    Nudge { id: str, step: i64 }
+    Refresh(str)
+    PlayAll(str)
+    OpenLauncher(str)
+    Remove(str)
+    ToggleShowHidden(str)
+    Play(str)
+    Stop(str)
+    Focus(str)
+    OfferClients { id: str, spot: ui.Id }
+    OfferCharacter(str)
+    Offer { choice: Choice, spot: ui.Id }
+    Step { choice: Choice, step: i64 }
+    AddClient
+    RemoveClient
+    SaveOptions
+    Toggle(Setting)
+    SignOutLauncher
+    OpenFolder
+    Export
+    Import
+    TakeSuggestion
+    OpenUpdate
+    DismissUpdate
+    Slide { kind: ui.DragKind, y: f32, from: f32, top: f32, size: f32, room: f32 }
+    Hover { id: ui.Id, text: str }
+    Leave(ui.Id)
+
+    Choose { id: str, client: Option<str> }
+    Rename(str)
+    AskNote(str)
+    AskOptions(str)
+    UseProfile { id: str, profile: str }
+    UseSettings(str)
+    ToggleGroup { id: str, group: str, join: bool }
+    NewGroup(str)
+    ToggleHidden(str)
+    CopySession(str)
+    CreateShortcut { name: str, command: jm.core.Command }
+    StopGroup(str)
+    RenameGroup(str)
+    DeleteGroup(str)
+    ReviveGroup(str)
+    Arrange
+    StopAll
+    PlayAgain(str)
+    TrayPlay(str)
+    TrayGroup(str)
+    AskReady
+    Seek(ui.Id)
+    Pick { choice: Choice, ix: u64 }
+
+    Point { level: u64, ix: u64 }
+    Take { level: u64, ix: u64 }
+    Press(ui.KeyIn)
+    Letter(str)
+    Unfold(u64)
+    CloseMenu
+    ShowTip(ui.Id)
+    SaveAnswer
+    DropAnswer
+
+    Start
+    Hear
+    SlideOn
+    Watch
+    Record
+    Freshen
+    Tile { settled: bool, moved: u64 }
+    Resume(u64)
+    Resized(ui.WindowInfo)
+    TrayResized(ui.WindowInfo)
+    Restore
+    Exit
+}

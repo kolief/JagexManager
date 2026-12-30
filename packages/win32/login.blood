@@ -1,0 +1,115 @@
+namespace jm.win32
+
+@derive(Copy, Eq)
+pub struct LoginLook {
+    pub dark: bool
+    pub background: u32
+    pub text: u32
+    pub line: u32
+}
+
+pub fn LoginLook.runelite() -> LoginLook {
+    LoginLook { dark: true, background: 0x1E1E1E, text: 0xA5A5A5, line: 0x363636 }
+}
+
+pub fn LoginLook.dark() -> LoginLook {
+    LoginLook { dark: true, background: 0x202020, text: 0xCCCCCC, line: 0x303030 }
+}
+
+pub fn LoginLook.light() -> LoginLook {
+    LoginLook { dark: false, background: 0xFAFAFA, text: 0x5F5F5F, line: 0xEBEBEB }
+}
+
+@derive(Eq)
+pub enum LoginEvent {
+    Redirect { url: str }
+    Closed { error: Option<str> }
+}
+
+pub struct Login {
+    priv handle: u64
+}
+
+priv fn join_lines(lines: Vec<str>) -> Vec<u8> {
+    let text: str = ""
+    for line in lines {
+        text.push(line)
+        text.push("\n")
+    }
+    std.bytes.of_str(text)
+}
+
+pub fn code_redirects() -> Vec<str> {
+    ["jagex:", jm.core.LAUNCHER_REDIRECT]
+}
+
+pub fn token_redirects() -> Vec<str> {
+    [jm.core.CONSENT_REDIRECT]
+}
+
+pub fn is_redirect(url: str, redirects: Vec<str>) -> bool needs { Win32Sys } {
+    Win32Sys.is_redirect(std.bytes.of_str(url), join_lines(redirects)) != 0
+}
+
+pub fn page_address(url: str) -> str needs { Win32Sys } {
+    let buf = Vec.filled(url.len() + 4, 0u8)
+    let len: u64 = 0
+    if Win32Sys.page_address(std.bytes.of_str(url), mut buf, mut len) != 0 {
+        return ""
+    }
+    std.text.from_utf8(buf.slice(0, len)) catch { std.Malformed { .. } => "" }
+}
+
+pub fn Login.open(
+    owner: u64,
+    data_folder: str,
+    url: str,
+    redirects: Vec<str>,
+    look: LoginLook
+) -> Login needs { Win32Sys } fails { Win32Error } {
+    let handle = Win32Sys.login_open(
+        owner,
+        std.bytes.of_str(data_folder),
+        std.bytes.of_str(url),
+        join_lines(redirects),
+        if look.dark { 1 } else { 0 },
+        look.background,
+        look.text,
+        look.line
+    )
+    if handle == 0 {
+        fail Win32Error { message: "The sign-in window could not be opened." }
+    }
+    Login { handle: handle }
+}
+
+pub fn Login.poll(login: Login) -> Option<LoginEvent> needs { Win32Sys } {
+    loop (cap: u64 = 4096) {
+        let buf = Vec.filled(cap, 0u8)
+        let len: u64 = 0
+        let kind = Win32Sys.login_poll(login.handle, mut buf, mut len)
+        if kind == 4 {
+            continue(len)
+        }
+        if kind == 0 {
+            return .None
+        }
+        if kind == 2 {
+            return .Some(.Closed { error: .None })
+        }
+        let text = std.text.from_utf8(buf.slice(0, len)) catch { std.Malformed { .. } => "" }
+        return .Some(if kind == 1 { LoginEvent.Redirect { url: text } } else { LoginEvent.Closed { error: .Some(text) } })
+    }
+}
+
+pub fn Login.visit(login: Login, url: str, redirects: Vec<str>) needs { Win32Sys } {
+    Win32Sys.login_visit(login.handle, std.bytes.of_str(url), join_lines(redirects))
+}
+
+pub fn Login.close(move login: Login) needs { Win32Sys } {
+    Win32Sys.login_close(login.handle)
+}
+
+pub fn clear_profiles(data_folder: str) needs { Win32Sys } {
+    Win32Sys.clear_profiles(std.bytes.of_str(data_folder))
+}

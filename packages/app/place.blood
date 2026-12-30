@@ -1,0 +1,229 @@
+namespace jm.app
+
+@derive(Copy, Eq)
+pub enum Win {
+    Main
+    Menu
+    Sub
+    Tip
+    Ask
+}
+
+pub const MENU_TITLE: str = "JagexManager menu"
+pub const SUB_TITLE: str = "JagexManager submenu"
+pub const TIP_TITLE: str = "JagexManager tip"
+pub const TRAY_TITLE: str = "JagexManager tray menu"
+
+priv const ROUND_CORNER: u32 = 0
+priv const TIP_DROP: f32 = 19.0
+
+priv fn area_right(a: jm.core.Area) -> f32 { (a.left + a.width).to_f32() }
+
+priv fn area_bottom(a: jm.core.Area) -> f32 { (a.top + a.height).to_f32() }
+
+priv fn work_at(x: f32, y: f32) -> jm.core.Area needs { jm.win32.Win32Sys } {
+    match jm.win32.screen_at(x.to_i32(), y.to_i32()) {
+        .Some(s) => s.work
+        .None => jm.core.Area { left: 0, top: 0, width: 1920, height: 1080 }
+    }
+}
+
+pub fn App.place_offer(mut a: App, origin: (f32, f32), scale: f32, spot: Option<ui.Rect>, focus: ui.Id, host: u64) needs { Host, ui.WindowHost } {
+    let taken = std.mem.replace(mut a.offer, .None)
+    let .Some(o) = move taken else { return }
+    if o.items.is_empty() { return }
+    let least: f32 = if o.drop == .List && spot is .Some(r) { r.w } else { 0.0 }
+    let (w, h) = Panel.size(o.items, o.drop, a.look, host, least)
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let above: f32 = 0.0
+    match o.anchor {
+        .Mouse { x: mx, y: my } => {
+            x = mx.to_f32()
+            y = my.to_f32()
+            above = y
+        }
+        .Below(_) => {
+            let r = spot ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+            let gap: f32 = if o.drop == .List { 1.0 } else { 0.0 }
+            x = origin.0 + r.x * scale
+            y = origin.1 + (r.y + r.h + gap) * scale
+            above = origin.1 + (r.y - gap) * scale
+        }
+    }
+    let work = work_at(x, y)
+    let most = work.height.to_f32() / scale
+    if o.drop == .List { most = std.f32.round(most / 3.0) }
+    let tall = std.num.min(h, most)
+    if y + tall * scale > area_bottom(work) {
+        y = if above - tall * scale >= work.top.to_f32() { above - tall * scale } else { area_bottom(work) - tall * scale }
+    }
+    x = std.num.max(std.num.min(x, area_right(work) - w * scale), work.left.to_f32())
+    let at: Option<u64> = .None
+    if o.drop == .List {
+        for i in 0..o.items.len() {
+            if o.items[i].tick == .Some(true) { at = .Some(i) }
+        }
+    }
+    a.popup = .Some(Popup {
+        panel: Panel { items: o.items, at, w, h: tall, x: x / scale, y: y / scale, area: work }
+        drop: o.drop
+        tray: o.tray
+        scale
+        back: focus
+    })
+    a.page.covered = !o.tray
+    a.forget_tip()
+}
+
+pub fn App.place_sub(mut a: App, host: u64) needs { Host, ui.WindowHost } {
+    let held = std.mem.replace(mut a.popup, .None)
+    if move held is .Some(p) {
+        if p.unfold is .Some(first) { p.place_sub(first, a.look, host) }
+        a.popup = .Some(move p)
+    }
+}
+
+priv fn Popup.place_sub(mut p: Popup, first: bool, look: Look, host: u64) needs { ui.WindowHost } {
+    p.unfold = .None
+    let items = p.panel.items[p.parent].sub.clone()
+    let (w, h) = Panel.size(items, .Menu, look, host, 0.0)
+    let work = p.panel.area
+    let x = p.panel.x + p.panel.w - 4.0
+    if (x + w) * p.scale > area_right(work) { x = p.panel.x - w + 4.0 }
+    let y = p.panel.y + p.panel.top(p.parent, .Menu, look) - 7.0
+    let tall = std.num.min(h, work.height.to_f32() / p.scale)
+    if (y + tall) * p.scale > area_bottom(work) { y = area_bottom(work) / p.scale - tall }
+    let sub = Panel { items, w, h: tall, x, y, area: work }
+    if first { sub.at = sub.next(1) }
+    p.sub = .Some(move sub)
+}
+
+priv fn tip_lines(text: str, host: u64, room: f32) -> Vec<str> needs { ui.WindowHost } {
+    let out: Vec<str> = []
+    let now: str = ""
+    for word in text.split(" ") {
+        let next = if now.is_empty() { word.clone() } else { "$now $word" }
+        if now.is_empty() || measure(host, next, 12.0, FACE_TIP) <= room {
+            now = next
+        } else {
+            out.push(now.clone())
+            now = word.clone()
+        }
+    }
+    out.push(now)
+    out
+}
+
+pub fn App.place_tip(mut a: App, scale: f32, host: u64) needs { Host, ui.WindowHost } {
+    if !a.hint_due { return }
+    a.hint_due = false
+    let lines = tip_lines(a.hint, host, 300.0)
+    let widest: f32 = 0.0
+    for l in lines { widest = std.num.max(widest, measure(host, l, 12.0, FACE_TIP)) }
+    let w = std.f32.ceil(widest) + 20.0
+    let h = std.f32.round(lines.len().to_f32() * 15.96 + 15.0)
+    let (mx, my) = jm.win32.cursor()
+    let work = work_at(mx.to_f32(), my.to_f32())
+    let x = std.num.max(std.num.min(mx.to_f32(), area_right(work) - w * scale), work.left.to_f32())
+    let y = my.to_f32() + TIP_DROP * scale
+    if y + h * scale > area_bottom(work) { y = my.to_f32() - h * scale }
+    a.tip = .Some(Tip { text: a.hint.clone(), lines, w, h, x: x / scale, y: y / scale })
+}
+
+pub fn App.place_prompt(mut a: App, host: u64) needs { ui.WindowHost } {
+    let held = std.mem.replace(mut a.prompt, .None)
+    if move held is .Some(p) {
+        if !p.sized {
+            let font = a.look.font(.Body)
+            p.h = p.height(a.look, count_lines(host, p.question, font), count_lines(host, p.note, font))
+            p.sized = true
+        }
+        a.prompt = .Some(move p)
+    }
+}
+
+priv fn count_lines(host: u64, text: str, font: ui.Font) -> u64 needs { ui.WindowHost } {
+    let count: u64 = 1
+    let now: str = ""
+    for word in text.split(" ") {
+        let next = if now.is_empty() { word.clone() } else { "$now $word" }
+        if now.is_empty() || measure(host, next, font.size_pt, font.face) <= PROMPT_W - 40.0 {
+            now = next
+        } else {
+            count += 1
+            now = word.clone()
+        }
+    }
+    count
+}
+
+pub fn declare(a: App, mut sh: ui.app.Shell<Win, Msg>) {
+    let theme: ui.tokens.Theme = if a.look.dark { .Dark } else { .Light }
+    sh.window_with(.Main, title_text(), ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size { w: 424.0, h: 601.0 }, min: .Some(ui.Size { w: 404.0, h: 361.0 }), visible: !a.hidden }
+        theme
+    })
+    sh.on_close(.Exit)
+    sh.on_change({ info => .Resized(info) })
+    sh.on_quit(.Exit)
+    sh.every("watch", std.time.Duration { ns: 1_000_000_000 }, .Watch)
+    sh.every("record", std.time.Duration { ns: 600_000_000_000 }, .Record)
+    if a.fresh { sh.every("freshen", std.time.Duration { ns: 3_600_000_000_000 }, .Freshen) }
+    if a.popup is .Some(p) {
+        sh.window_with(.Menu, if p.tray { TRAY_TITLE } else { MENU_TITLE }, panel_spec(p.panel, theme, p.tray))
+        sh.on_change({ info => .TrayResized(info) })
+        if p.sub is .Some(s) { sh.window_with(.Sub, SUB_TITLE, panel_spec(s, theme, false)) }
+    }
+    if a.tip is .Some(t) {
+        sh.window_with(.Tip, TIP_TITLE, ui.app.WindowSpec {
+            kind: .FloatingPanel { size: ui.Size { w: t.w, h: t.h }, origin: .Some(ui.app.Point { x: t.x, y: t.y }), focus: .NoKey, ignores_mouse: true }
+            theme
+        })
+    }
+    if a.prompt is .Some(p) && p.sized {
+        sh.window_with(.Ask, p.title, ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.Size { w: PROMPT_W, h: p.h }, visible: p.placed }
+            theme
+        })
+        sh.on_close(.DropAnswer)
+    }
+}
+
+priv fn panel_spec(p: Panel, theme: ui.tokens.Theme, takes: bool) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .FloatingPanel {
+            size: ui.Size { w: p.w, h: p.h }
+            origin: .Some(ui.app.Point { x: p.x, y: p.y })
+            focus: if takes { .Activating } else { .NoKey }
+        }
+        theme
+    }
+}
+
+pub fn draw(id: Win, a: App, mut v: ui.View<Msg>) {
+    let l = a.look
+    match id {
+        .Main => draw_main(a.page, mut v)
+        .Menu => {
+            if a.popup is .Some(p) {
+                draw_panel(p.panel, p.drop, 0, l, mut v)
+                if p.tray { draw_keys(mut v) }
+            }
+        }
+        .Sub => {
+            if a.popup is .Some(p) && p.sub is .Some(s) { draw_panel(s, .Menu, 1, l, mut v) }
+        }
+        .Tip => {
+            if a.tip is .Some(t) { draw_tip(t, l, mut v) }
+        }
+        .Ask => {
+            if a.prompt is .Some(p) { draw_prompt(p, l, mut v) }
+        }
+    }
+}
+
+priv fn draw_keys(mut v: ui.View<Msg>) {
+    let keys: Vec<ui.KeyIn> = [.Up, .Down, .Left, .Right, .Enter, .Space, .Escape]
+    for key in keys { v.key(key, ui.Mods {}, .Press(key)) }
+}

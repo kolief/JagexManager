@@ -1,0 +1,153 @@
+namespace jm.app
+
+pub fn App.change(mut a: App, move changed: jm.core.Settings) needs { Host } {
+    if changed.use_game_font != a.settings.use_game_font && changed.use_game_font != a.game {
+        a.show_font(changed.use_game_font)
+        if a.game != changed.use_game_font { a.say(FONT_MISSING) }
+        changed.use_game_font = a.game
+    }
+    if changed.same(a.settings) { return }
+    let before = a.settings.clone()
+    a.settings = move changed
+    a.show_settings()
+    if a.settings.theme != before.theme { a.show_theme() }
+    a.roster.set_sort(a.settings.sort)
+    a.roster.keep_placement = a.settings.keep_placement
+    if a.settings.use_hotkeys != before.use_hotkeys { a.apply_hotkeys() }
+    if a.settings.show_levels != before.show_levels {
+        a.find_levels(false)
+        if !a.settings.show_levels { a.roster.forget_levels() }
+    }
+    let error: Option<str> = try {
+        a.settings.save(a.paths.settings)?
+        .None
+    } catch {
+        std.sys.IoError { path, kind } => .Some(jm.win32.io_text(std.sys.IoError { path, kind }))
+    }
+    if error is .Some(text) { a.say(text) }
+}
+
+pub fn App.save_options(mut a: App) needs { Host } {
+    let next = a.settings.clone()
+    next.set_options(a.settings.find_program(a.known, .None, .None).name, a.options.value)
+    a.change(move next)
+}
+
+pub fn App.apply_hotkeys(mut a: App) needs { Host } {
+    let taken: Vec<i32> = match a.inbox {
+        .Some(inbox) => if a.settings.use_hotkeys { inbox.take_keys() } else { inbox.free_keys(); [] }
+        .None => []
+    }
+    if taken.is_empty() { return }
+    let keys: Vec<str> = []
+    for number in taken { keys.push("Ctrl+Alt+$number") }
+    let list = std.text.join(keys, ", ")
+    a.say(if taken.len() == 1 {
+        "$list is already used by another program, so it does nothing here."
+    } else {
+        "$list are already used by another program, so they do nothing here."
+    })
+}
+
+pub fn App.toggle(mut a: App, s: Setting) needs { Host } {
+    let next = a.settings.clone()
+    match s {
+        .Autostart => {
+            let wanted = !a.shown.autostart
+            let error: Option<str> = try {
+                jm.win32.Autostart.current().set(wanted)?
+                .None
+            } catch {
+                jm.win32.Win32Error { message, .. } => .Some(message)
+            }
+            if error is .Some(text) { a.say(text) }
+            a.show_settings()
+            return
+        }
+        .Tray => next.use_tray = !next.use_tray
+        .Warn => next.warn_membership = !next.warn_membership
+        .Levels => next.show_levels = !next.show_levels
+        .Updates => next.check_updates = !next.check_updates
+        .Placement => next.keep_placement = !next.keep_placement
+        .Hotkeys => next.use_hotkeys = !next.use_hotkeys
+    }
+    a.change(move next)
+}
+
+pub fn App.choices(a: App, choice: Choice) -> (Vec<str>, u64) {
+    let shown: Vec<str> = match choice {
+        .Client => a.settings.names(a.known)
+        .Gap => jm.core.settings_gaps().map({ gap => gap_text(gap) })
+        .Theme => ["RuneLite", "Use Windows setting", "Light", "Dark"]
+        .Font => ["RuneScape", "Default"]
+        .Sort => ["Jagex order", "Last played"]
+    }
+    let now = match choice {
+        .Client => a.settings.find_program(a.known, .None, .None).name
+        .Gap => gap_text(a.settings.gap)
+        .Theme => theme_text(a.settings.theme)
+        .Font => if a.game { "RuneScape" } else { "Default" }
+        .Sort => sort_text(a.settings.sort)
+    }
+    for i in 0..shown.len() {
+        if shown[i] == now { return (shown, i) }
+    }
+    (shown, 0)
+}
+
+pub fn App.choice_items(a: App, choice: Choice) -> (Vec<Item>, u64) {
+    let (shown, at) = a.choices(choice)
+    let items: Vec<Item> = []
+    for i in 0..shown.len() {
+        let one = ticked(shown[i], i == at, .Pick { choice, ix: i })
+        if choice == .Font && i == 0 { one.ready = a.game_offered || a.game }
+        items.push(move one)
+    }
+    (items, at)
+}
+
+pub fn App.step(mut a: App, choice: Choice, step: i64) needs { Host } {
+    let (items, at) = a.choice_items(choice)
+    let next = at.to_i64() + step
+    if next >= 0 && next < items.len().to_i64() && items[next.to_u64()].ready { a.pick(choice, next.to_u64()) }
+}
+
+pub fn App.pick(mut a: App, choice: Choice, ix: u64) needs { Host } {
+    let (shown, at) = a.choices(choice)
+    if ix == at || ix >= shown.len() { return }
+    let next = a.settings.clone()
+    match choice {
+        .Client => next.switch_client(shown[ix], a.options.value)
+        .Gap => next.gap = jm.core.settings_gaps()[ix]
+        .Theme => next.theme = match ix { 0 => .RuneLite, 1 => .System, 2 => .Light, _ => .Dark }
+        .Sort => next.sort = if ix == 0 { .Jagex } else { .Played }
+        .Font => {
+            let wanted = ix == 0
+            a.show_font(wanted)
+            if a.game == wanted {
+                next.use_game_font = wanted
+                a.change(move next)
+            } else {
+                a.say(FONT_MISSING)
+            }
+            a.show_settings()
+            return
+        }
+    }
+    a.change(move next)
+}
+
+pub fn App.add_client(mut a: App) needs { Host } {
+    let .Some(path) = jm.win32.open_file_dialog(a.hwnd, "Add a game client", "Programs (*.exe)", "exe") else { return }
+    let next = a.settings.clone()
+    let name = next.add_client(path, a.known)
+    next.switch_client(name, a.options.value)
+    a.change(move next)
+}
+
+pub fn App.remove_client(mut a: App) needs { Host } {
+    let next = a.settings.clone()
+    next.remove_client(a.settings.find_program(a.known, .None, .None).name)
+    a.change(move next)
+    if a.roster.prune(a.settings.names(a.known)) { let _ = a.save() }
+}

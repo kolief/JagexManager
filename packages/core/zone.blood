@@ -1,0 +1,83 @@
+namespace jm.core
+
+priv const ZONE_STEP: i64 = 604800
+
+@derive(Eq)
+pub struct ZoneShift {
+    pub at: i64
+    pub offset: i64
+}
+
+@derive(Eq)
+pub struct Zone {
+    pub offset: i64
+    pub shifts: Vec<ZoneShift>
+}
+
+pub fn Zone.fixed(offset: i64) -> Zone {
+    Zone { offset: offset, shifts: [] }
+}
+
+priv fn zone_probe(unix_secs: i64) -> i64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Clock.zone_offset(std.time.Timestamp { ns: unix_secs * 1_000_000_000 })?
+}
+
+pub fn Zone.load(from_unix: i64, to_unix: i64) -> Zone needs { std.sys.Clock } fails { std.sys.IoError } {
+    let at: i64 = from_unix
+    let offset: i64 = zone_probe(at)?
+    let zone: Zone = Zone.fixed(offset)
+    while at < to_unix {
+        let next: i64 = at + ZONE_STEP
+        let found: i64 = zone_probe(next)?
+        if found != offset {
+            let low: i64 = at
+            let high: i64 = next
+            while high - low > 1 {
+                let mid: i64 = low + (high - low) / 2
+                if zone_probe(mid)? == offset {
+                    low = mid
+                } else {
+                    high = mid
+                }
+            }
+            offset = zone_probe(high)?
+            zone.shifts.push(ZoneShift { at: high, offset: offset })
+            at = high
+        } else {
+            at = next
+        }
+    }
+    zone
+}
+
+pub fn Zone.at(z: Zone, unix_secs: i64) -> i64 {
+    let offset: i64 = z.offset
+    for shift in z.shifts {
+        if unix_secs >= shift.at {
+            offset = shift.offset
+        }
+    }
+    offset
+}
+
+pub fn Zone.day(z: Zone, unix_secs: i64) -> i64 {
+    pd_floor_div(unix_secs + z.at(unix_secs), DAY_SECONDS)
+}
+
+pub fn Zone.midnight(z: Zone, day: i64) -> i64 {
+    let local: i64 = day * DAY_SECONDS
+    let before: i64 = z.at(local - DAY_SECONDS - z.at(local))
+    let after: i64 = z.at(local + DAY_SECONDS - z.at(local))
+    let before_fits: bool = z.at(local - before) == before
+    let after_fits: bool = z.at(local - after) == after
+    let offset: i64 = if before_fits && !after_fits {
+        before
+    } else if after_fits && !before_fits {
+        after
+    } else if before < after {
+        before
+    } else {
+        after
+    }
+    local - offset
+}

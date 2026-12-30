@@ -1,0 +1,71 @@
+namespace jm.win32
+
+priv fn test_pipe(name: str) -> str needs { Win32Sys } fails { Win32Error } {
+    let own = relay_pipe_name()?
+    "$own.test.$name.${utc_stamp()}"
+}
+
+priv fn hear(srv: RelayServer) -> Option<str> needs { Win32Sys } {
+    for _ in 0..300 {
+        let heard = srv.poll()
+        if heard.is_some() {
+            return heard
+        }
+        sleep_ms(20)
+    }
+    .None
+}
+
+test "commands reach the running copy in order" {
+    provide { Win32Sys } {
+        let pipe = test_pipe("order")?
+        let srv = RelayServer.listen(pipe)?
+        assert srv.poll().is_none()
+        assert relay_send(pipe, "Play\nc1")
+        assert relay_send(pipe, "Open")
+        assert hear(srv) == .Some("Play\nc1")
+        assert hear(srv) == .Some("Open")
+        assert srv.poll().is_none()
+        srv.close()
+    }
+}
+
+test "sending with nobody listening fails" {
+    provide { Win32Sys } {
+        assert !relay_send(test_pipe("nobody")?, "Open")
+    }
+}
+
+test "stopped relay hears nothing" {
+    provide { Win32Sys } {
+        let pipe = test_pipe("stopped")?
+        let srv = RelayServer.listen(pipe)?
+        assert relay_send(pipe, "Open")
+        srv.close()
+        assert !relay_send(pipe, "Open")
+    }
+}
+
+test "relay recovers when a client leaves without sending" {
+    provide { Win32Sys } {
+        let pipe = test_pipe("recovers")?
+        let srv = RelayServer.listen(pipe)?
+        let _ = relay_send(pipe, "")
+        let _ = relay_send(pipe, "")
+        for _ in 0..5 {
+            if relay_send(pipe, "Play\nc1") {
+                break
+            }
+        }
+        assert hear(srv) == .Some("Play\nc1")
+        srv.close()
+    }
+}
+
+test "pipe name belongs to this user and session" {
+    provide { Win32Sys } {
+        let name = relay_pipe_name()?
+        assert name.starts_with(r"\\.\pipe\JagexManager.S-1-")
+        assert name.split(".").len() == 4
+    }
+}

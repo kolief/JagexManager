@@ -1,0 +1,224 @@
+namespace jm.core
+
+pub const BACKUP_SIZE_LIMIT: u64 = 1048576
+
+priv const BACKUP_NAME_LIMIT: u64 = 100
+priv const BACKUP_PATH_LIMIT: u64 = 1000
+
+@derive(Eq)
+pub struct BackupData {
+    pub settings: Settings
+    pub characters: Map<str, Preference>
+}
+
+priv fn is_disallowed_codepoint(c: u32) -> bool {
+    if c <= 0x1F || (c >= 0x7F && c <= 0x9F) {
+        return true
+    }
+    if c == 0x2028 || c == 0x2029 {
+        return true
+    }
+    if c == 0x00AD
+        || (c >= 0x0600 && c <= 0x0605)
+        || c == 0x061C
+        || c == 0x06DD
+        || c == 0x070F
+        || c == 0x0890
+        || c == 0x0891
+        || c == 0x08E2
+        || c == 0x180E
+        || (c >= 0x200B && c <= 0x200F)
+        || (c >= 0x202A && c <= 0x202E)
+        || (c >= 0x2060 && c <= 0x2064)
+        || (c >= 0x2066 && c <= 0x206F)
+        || c == 0xFEFF
+        || (c >= 0xFFF9 && c <= 0xFFFB)
+    {
+        return true
+    }
+    false
+}
+
+pub fn is_plain_text(s: str) -> bool {
+    for c in s.chars() {
+        if is_disallowed_codepoint(c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_plain_opt(s: Option<str>) -> bool {
+    match s {
+        .Some(v) => is_plain_text(v)
+        .None => true
+    }
+}
+
+priv fn backup_unreadable() -> BackupError {
+    BackupError { message: "This file is not a JagexManager backup, or it is damaged." }
+}
+
+priv fn sanitize_backup_entry(p: Preference) -> Preference {
+    Preference.tidy(Preference {
+        choice: p.choice.clone()
+        nickname: p.nickname.clone()
+        options: p.options.clone()
+        hidden: p.hidden
+        played_unix: .None
+        groups: p.groups.clone()
+        note: p.note.clone()
+        placement: .None
+        playtime: []
+    })
+}
+
+priv fn push_backup_entry(mut out: std.bytes.Bytes, p: Preference) {
+    out.push_str("{\"Choice\":")
+    push_opt_text(mut out, p.choice)
+    out.push_str(",\"Nickname\":")
+    push_opt_text(mut out, p.nickname)
+    out.push_str(",\"Options\":")
+    push_opt_text(mut out, p.options)
+    out.push_str(",\"Hidden\":")
+    if p.hidden {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\"Groups\":[")
+    let i: u64 = 0
+    while i < p.groups.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        push_text(mut out, p.groups[i])
+        i += 1
+    }
+    out.push_str("],\"Note\":")
+    push_opt_text(mut out, p.note)
+    out.push_byte('}')
+}
+
+pub fn backup_write(settings: Settings, accounts: Vec<Account>) -> str {
+    let entries: Map<str, Preference> = Map.new()
+    for account in accounts {
+        account.preferences.for_each { id, preference =>
+            let entry: Preference = sanitize_backup_entry(preference)
+            if !entry.is_none() {
+                entries.insert(id.clone(), move entry)
+            }
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"JagexManager\":1,\"Settings\":")
+    push_settings_json(mut out, settings)
+    out.push_str(",\"Characters\":{")
+    let written: u64 = 0
+    entries.for_each { id, entry =>
+        if written > 0 {
+            out.push_byte(',')
+        }
+        push_text(mut out, id)
+        out.push_byte(':')
+        push_backup_entry(mut out, entry)
+        written += 1
+    }
+    out.push_str("}}")
+    let compact: str = out.to_str() catch { std.Malformed { .. } => "{}" }
+    pretty_json(compact)
+}
+
+priv fn read_entry(c: std.json.Cursor) -> Option<Preference> fails { Unfit, std.json.Bad } {
+    let entry: Preference = Preference.empty()
+    entry.choice = need_text(c, "Choice")?
+    entry.nickname = need_text(c, "Nickname")?
+    entry.options = need_text(c, "Options")?
+    entry.hidden = need_flag(c, "Hidden")?
+    entry.groups = read_groups(c)?
+    entry.note = need_text(c, "Note")?
+    let tidy: Preference = entry.tidy()
+    if !tidy.fits() || tidy.is_none() || opt_len(tidy.choice) > BACKUP_NAME_LIMIT {
+        return .None
+    }
+    if !is_plain_opt(tidy.choice) || !is_plain_opt(tidy.nickname) || !is_plain_opt(tidy.options) || !is_plain_opt(tidy.note) {
+        return .None
+    }
+    for group in tidy.groups {
+        if !is_plain_text(group) {
+            return .None
+        }
+    }
+    .Some(tidy)
+}
+
+priv fn shared_settings(saved: std.json.Cursor, known: Vec<Program>) -> Settings fails { BackupError, std.json.Bad } {
+    let settings: Settings = read_settings(saved, known)?
+    for p in settings.custom {
+        if text_len(p.name) > BACKUP_NAME_LIMIT
+            || text_len(p.path) > BACKUP_PATH_LIMIT
+            || !is_plain_text(p.name)
+            || !is_plain_text(p.path)
+        {
+            fail backup_unreadable()
+        }
+    }
+    let fits: bool = true
+    settings.options.for_each { _, text =>
+        if text_len(text) > OPTIONS_LIMIT || !is_plain_text(text) {
+            fits = false
+        }
+    }
+    if !fits {
+        fail backup_unreadable()
+    }
+    settings
+}
+
+pub fn backup_read(json: str, known: Vec<Program>) -> BackupData fails { BackupError } {
+    if !json_whole(json) {
+        fail backup_unreadable()
+    }
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(json)
+        if field_int(root, "JagexManager") != .Some(1) {
+            fail backup_unreadable()
+        }
+        let .Some(saved) = json_field(root, "Settings") else { fail backup_unreadable() }
+        if !json_object(saved) {
+            fail backup_unreadable()
+        }
+        let settings: Settings = shared_settings(saved, known)?
+        let characters: Map<str, Preference> = Map.new()
+        if json_field(root, "Characters") is .Some(found) {
+            let entries: std.json.Cursor = found
+            if json_object(entries) {
+                while entries.next_field()? is .Some(f) {
+                    let id: str = f.key_str()?
+                    if !id.is_empty() && json_object(f.value) {
+                        if read_entry(f.value)? is .Some(preference) {
+                            characters.insert(move id, move preference)
+                        }
+                    }
+                }
+            }
+        }
+        BackupData { settings: settings, characters: characters }
+    } catch {
+        std.json.Bad { .. } => fail backup_unreadable()
+        Unfit {} => fail backup_unreadable()
+        BackupError { message } => fail BackupError { message: message }
+    }
+}
+
+pub fn backup_load(path: str, known: Vec<Program>) -> BackupData needs { std.sys.Fs } fails { BackupError, std.sys.IoError } {
+    let data: Vec<u8> = std.sys.Fs.read(path)?
+    if data.len() > BACKUP_SIZE_LIMIT {
+        fail backup_unreadable()
+    }
+    let text: str = read_lossy(data)
+    while text.starts_with("\u{FEFF}") {
+        text = strip_mark(text)
+    }
+    backup_read(text, known)?
+}

@@ -1,0 +1,124 @@
+namespace jm.core
+
+priv fn only(c: Character) -> CharacterView {
+    let r = Roster.new()
+    r.add_account(person("user-1", "Player", "session-1", [c.clone()]))
+    row(r, c.id)
+}
+
+priv fn played_at(when: i64) -> str {
+    let r = with_player()
+    r.stamp_played("user-1", "c1", when)
+    row(r, "c1").detail ?? ""
+}
+
+test "membership shows P2P with days left or F2P" {
+    let unknown = only(plain("c1", "Main"))
+    assert(unknown.membership is .None)
+    assert(unknown.membership_note is .None)
+    assert(unknown.membership_left is .None)
+    assert(!unknown.member)
+
+    let member = only(ending("c1", "Main", NOW + DAY * 12 + DAY / 2, false))
+    assert(member.membership == .Some("P2P"))
+    assert(member.membership_left == .Some("13 days left"))
+    assert(member.membership_note == .Some("Ends on 27 January 2027"))
+    assert(member.member)
+
+    let renewing = only(ending("c1", "Main", NOW + 3 * 3600, true))
+    assert(renewing.membership_left == .Some("1 day left"))
+    assert(renewing.membership_note == .Some("Renews on 15 January 2027"))
+
+    let lapsed = only(ending("c1", "Main", NOW - 3 * DAY, false))
+    assert(lapsed.membership == .Some("F2P"))
+    assert(lapsed.membership_left is .None)
+    assert(lapsed.membership_note == .Some("Ended on 12 January 2027"))
+    assert(!lapsed.member)
+
+    let never = only(Character { id: "c1", name: "Main", membership: .Some(Membership { ends_unix: .None, renews: false }) })
+    assert(never.membership == .Some("F2P"))
+    assert(never.membership_note is .None)
+}
+
+test "lapsing flags membership ending within three days" {
+    assert(only(ending("c1", "Main", NOW + DAY * 5 / 2, false)).lapsing)
+    assert(only(ending("c1", "Main", NOW + DAY * 3, false)).lapsing)
+    assert(!only(ending("c1", "Main", NOW + DAY * 7 / 2, false)).lapsing)
+    assert(!only(ending("c1", "Main", NOW + DAY * 5 / 2, true)).lapsing)
+    assert(!only(ending("c1", "Main", NOW - DAY, false)).lapsing)
+}
+
+test "nickname is shown with the real name beside" {
+    let r = with_player()
+    r.set_nickname("user-1", "c1", .Some("Iron"))
+    r.set_launch("user-1", "c1", .Some("--profile=Iron"), "RuneLite")
+    assert(row(r, "c1").name == "Iron")
+    assert(row(r, "c1").detail == .Some("Main · RuneLite · --profile=Iron"))
+    assert(row(r, "c1").real_name == "Main")
+    assert(row(r, "c2").detail is .None)
+}
+
+test "hidden characters show only when asked" {
+    let r = with_player()
+    r.set_hidden("user-1", "c2", true)
+    let view = r.account_view(0, utc_now())
+    assert(view.hidden_count == 1)
+    assert(view.hidden_link == "Show 1 hidden character")
+    assert(!row(r, "c2").visible)
+    r.set_show_hidden("user-1", true)
+    assert(row(r, "c2").visible)
+    assert(r.account_view(0, utc_now()).hidden_link == "Hide them again")
+    r.set_hidden("user-1", "c2", false)
+    assert(!r.account_view(0, utc_now()).show_hidden)
+    assert(r.account_view(0, utc_now()).hidden_count == 0)
+}
+
+test "summary counts the characters" {
+    let r = with_player()
+    let _ = swap_characters(mut r, [])
+    assert(r.account_view(0, utc_now()).summary == "No characters yet")
+    let _ = swap_characters(mut r, [plain("c1", "Main")])
+    assert(r.account_view(0, utc_now()).summary == "1 character")
+    let _ = swap_characters(mut r, player().characters)
+    assert(r.account_view(0, utc_now()).summary == "2 characters")
+}
+
+test "unnamed character gets a placeholder" {
+    assert(only(plain("c9", "")).name == "Unnamed character")
+}
+
+test "detail says when a character was last played" {
+    assert(played_at(NOW) == "Played today")
+    assert(played_at(NOW - DAY) == "Played yesterday")
+    assert(played_at(NOW - 3 * DAY) == "Played 3 days ago")
+    assert(played_at(NOW - 30 * DAY) == "Played on 16 December 2026")
+}
+
+test "preferences tidy their groups" {
+    let loose = Preference.empty()
+    loose.groups = [" Skilling", "bossing", "", "SKILLING", "Bossing "]
+    let tidy = loose.tidy()
+    assert(tidy.groups == ["bossing", "Skilling"])
+    assert(!tidy.is_none())
+}
+
+test "preferences with played times differ" {
+    let played = Preference.empty()
+    played.played_unix = .Some(NOW)
+    assert(played == played.clone())
+    assert(played != Preference.empty())
+}
+
+test "stats show levels and time played this week" {
+    let r = with_player()
+    let pref = Preference.empty()
+    pref.playtime = [PlayDay { year: 2027, month: 1, day: 7, seconds: 3600 }, PlayDay { year: 2027, month: 1, day: 15, seconds: 12000 }]
+    r.accounts[0].account.preferences.insert("c1", pref)
+    assert(row(r, "c1").stats == .Some("3h 20m this week"))
+    assert(row(r, "c2").stats is .None)
+    r.set_levels("Main", .Some(Levels { total: 1850, combat: .Some(87) }))
+    assert(row(r, "c1").stats == .Some("Combat 87 · Total 1,850 · 3h 20m this week"))
+    let view = r.account_view(0, utc_now())
+    assert(view.tally == "2 characters")
+    assert(view.summary == "2 characters · 3h 20m this week")
+}

@@ -1,0 +1,134 @@
+namespace ui
+
+@derive(Copy)
+pub enum Effect<Msg> {
+    Send { msg: Msg },
+
+    After { delay_ns: u64, msg: Msg },
+
+    Focus { key: ui.Id },
+    Animate { key: ui.Id, prop: ui.Prop, to: f32, token: motion.Token },
+
+    Quit,
+
+    Fullscreen,
+    Authority { change: ui.engine.AuthorityChange },
+}
+
+@inline
+pub fn Effect.map<Msg, Out>(move e: ui.Effect<Msg>, wrap: |move Msg| -> Out) -> ui.Effect<Out> {
+    let (is_after, delay_ns, payload): (bool, u64, Msg) = match move e {
+        .Send { msg } => (false, 0u64, move msg)
+        .After { delay_ns, msg } => (true, delay_ns, move msg)
+        .Focus { key } => return .Focus { key }
+        .Animate { key, prop, to, token } => return .Animate { key, prop, to, token }
+        .Quit => return .Quit
+        .Fullscreen => return .Fullscreen
+        .Authority { change } => return .Authority { change }
+    }
+    let mapped = wrap(move payload)
+    if is_after { .After { delay_ns, msg: move mapped } } else { .Send { msg: move mapped } }
+}
+
+pub struct Cmds<Msg> {
+    priv items: Vec<ui.Effect<Msg>> = []
+}
+
+pub fn Cmds.new<Msg>() -> ui.Cmds<Msg> {
+    ui.Cmds<Msg> {}
+}
+
+pub fn Cmds.len<Msg>(c: ui.Cmds<Msg>) -> u64 {
+    c.items.len()
+}
+
+pub fn Cmds.is_empty<Msg>(c: ui.Cmds<Msg>) -> bool {
+    c.items.is_empty()
+}
+
+pub fn Cmds.push<Msg>(mut c: ui.Cmds<Msg>, move effect: ui.Effect<Msg>) {
+    c.items.push(move effect)
+}
+
+pub fn Cmds.pop<Msg>(mut c: ui.Cmds<Msg>) -> Option<ui.Effect<Msg>> {
+    try { .Some(c.items.pop()?) } catch { NotFound {} => .None }
+}
+
+@inline
+pub fn Cmds.drain<Msg>(mut c: ui.Cmds<Msg>, visit: |move ui.Effect<Msg>| -> ()) {
+    let n = c.items.len()
+    if n == 0u64 { return }
+    c.items.reverse()
+    defer { c.items.clear() }
+    for _i in 0..n {
+        let e = c.items.pop() catch { NotFound {} => break }
+        visit(move e)
+    }
+}
+
+pub fn Cmds.send<Msg>(mut c: ui.Cmds<Msg>, move msg: Msg) {
+    c.items.push(ui.Effect<Msg>.Send { msg: move msg })
+}
+
+pub fn Cmds.after<Msg>(mut c: ui.Cmds<Msg>, delay: std.time.Duration, move msg: Msg) {
+    let delay_ns: u64 = if delay.ns <= 0i64 { 0u64 } else { delay.ns.to_u64() }
+    c.items.push(ui.Effect<Msg>.After { delay_ns, msg: move msg })
+}
+
+pub fn Cmds.focus<Msg>(mut c: ui.Cmds<Msg>, key: ui.Id) {
+    c.items.push(ui.Effect<Msg>.Focus { key })
+}
+
+pub fn Cmds.animate<Msg>(mut c: ui.Cmds<Msg>, key: ui.Id, prop: ui.Prop, to: f32, token: motion.Token) {
+    c.items.push(ui.Effect<Msg>.Animate { key, prop, to, token })
+}
+
+pub fn Cmds.quit<Msg>(mut c: ui.Cmds<Msg>) {
+    c.items.push(ui.Effect<Msg>.Quit)
+}
+
+pub fn Cmds.fullscreen<Msg>(mut c: ui.Cmds<Msg>) {
+    c.items.push(ui.Effect<Msg>.Fullscreen)
+}
+
+@inline
+pub fn Cmds.scope<Msg, Child, R>(mut c: ui.Cmds<Msg>, wrap: |move Child| -> Msg, body: |mut ui.Cmds<Child>| -> R from { body }) -> R {
+    let child = ui.Cmds.new<Child>()
+    let out = body(mut child)
+    if !child.is_empty() {
+        let base_len = c.items.len()
+        let done = false
+        defer {
+            if !done && c.items.len() > base_len { c.items.truncate(base_len) }
+        }
+        c.items.reserve(child.items.len())
+        for e in move child.items {
+            let (is_after, delay_ns, payload): (bool, u64, Child) = match move e {
+                .Send { msg } => (false, 0u64, move msg)
+                .After { delay_ns, msg } => (true, delay_ns, move msg)
+                .Focus { key } => { c.items.push(.Focus { key }); continue }
+                .Animate { key, prop, to, token } => { c.items.push(.Animate { key, prop, to, token }); continue }
+                .Quit => { c.items.push(.Quit); continue }
+                .Fullscreen => { c.items.push(.Fullscreen); continue }
+                .Authority { change } => { c.items.push(.Authority { change }); continue }
+            }
+            let mapped = wrap(move payload)
+            if is_after { c.items.push(.After { delay_ns, msg: move mapped }) }
+            else { c.items.push(.Send { msg: move mapped }) }
+        }
+        done = true
+    }
+    out
+}
+
+pub fn Cmds.set_enabled<Msg>(mut c: ui.Cmds<Msg>, id: ui.Id, enabled: bool) {
+    c.items.push(ui.Effect<Msg>.Authority { change: ui.engine.AuthorityChange.Enable { id, enabled } })
+}
+
+pub fn Cmds.revoke<Msg>(mut c: ui.Cmds<Msg>, id: ui.Id) {
+    c.items.push(ui.Effect<Msg>.Authority { change: ui.engine.AuthorityChange.Revoke { id } })
+}
+
+pub fn Cmds.retire<Msg>(mut c: ui.Cmds<Msg>, id: ui.Id) {
+    c.items.push(ui.Effect<Msg>.Authority { change: ui.engine.AuthorityChange.Retire { id } })
+}

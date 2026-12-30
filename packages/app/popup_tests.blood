@@ -1,0 +1,74 @@
+namespace jm.app
+
+priv fn panel(items: Vec<Item>) -> Panel {
+    Panel { items: items.clone(), w: 140.0, h: 40.0, x: 0.0, y: 0.0, area: jm.core.Area { left: 0, top: 0, width: 800, height: 600 } }
+}
+
+priv fn popup(items: Vec<Item>) -> Popup { Popup { panel: panel(items), drop: .Menu, tray: false } }
+
+test "a menu label drops its access key marker" {
+    let i = item("_Rename...", .Exit)
+    assert i.label == "Rename..."
+    assert i.letter == "r"
+    assert item("Copy _session", .Exit).letter == "s"
+    assert plain("a_b", .Exit).label == "a_b"
+}
+
+test "arrow keys skip rules and disabled entries and wrap round" {
+    let off = plain("Stop", .Exit)
+    off.ready = false
+    let p = panel([plain("Play", .Exit), off, rule(), plain("Rename", .Exit)])
+    assert p.next(1) == .Some(0)
+    assert p.next(-1) == .Some(3)
+    p.at = .Some(0)
+    assert p.next(1) == .Some(3)
+    p.at = .Some(3)
+    assert p.next(1) == .Some(0)
+    assert panel([rule()]).next(1) is .None
+}
+
+test "a letter picks the entry it marks" {
+    let p = panel([item("_Play", .Exit), item("_Rename", .Exit)])
+    assert p.lettered("r") == .Some(1)
+    assert p.lettered("x") is .None
+    assert p.lettered("") is .None
+}
+
+test "a submenu opens only on the entry under the pointer" {
+    let groups = plain("Groups", .Exit)
+    groups.sub = [plain("Skillers", .Exit)]
+    let p = popup([plain("Rename", .Exit), groups])
+    p.point(0, 0)
+    p.open_sub(1, false)
+    assert p.unfold is .None
+    p.point(0, 1)
+    p.open_sub(1, true)
+    assert p.unfold == .Some(true)
+    assert p.parent == 1
+    p.open_sub(9, true)
+    assert p.parent == 1
+}
+
+test "typed text stops at its limit" {
+    assert clip("abcdef", 4) == "abcd"
+    assert clip("abc", 4) == "abc"
+    let before = ui.TextField {}
+    before.set("abcd")
+    let text = before.clone()
+    text.set("abcde")
+    limit(mut text, before, 4)
+    assert text.value == "abcd"
+    let empty = ui.TextField {}
+    text.set("pasted text")
+    limit(mut text, empty, 6)
+    assert text.value == "pasted"
+}
+
+test "lower only changes plain capitals" {
+    assert lower("Rename 2 \u{C9}") == "rename 2 \u{C9}"
+}
+
+test "waits read as they do in settings" {
+    assert gap_text(0) == "No wait"
+    assert gap_text(5) == "5 seconds"
+}

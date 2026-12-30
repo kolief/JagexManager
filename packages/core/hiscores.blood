@@ -1,0 +1,127 @@
+namespace jm.core
+
+priv const HISCORES_URL: str = "https://secure.runescape.com/m=hiscore_oldschool/index_lite.json?player="
+priv const HISCORES_MAX_BYTES: u64 = 256 * 1024
+
+@derive(Eq)
+pub struct HiscoresError {
+    pub message: str
+}
+
+priv fn larger(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+pub fn combat_level(attack: i32, strength: i32, defence: i32, hitpoints: i32, ranged: i32, prayer: i32, magic: i32) -> i32 {
+    let base = 10 * (defence.to_i64() + hitpoints.to_i64() + (prayer / 2).to_i64())
+    let melee = attack.to_i64() + strength.to_i64()
+    let shots = ranged.to_i64() * 3 / 2
+    let spells = magic.to_i64() * 3 / 2
+    ((base + 13 * larger(melee, larger(shots, spells))) / 40).to_i32()
+}
+
+pub fn hiscores_parse_json(json: str) -> Option<Levels> {
+    if !json_whole(json) {
+        return .None
+    }
+    let root = std.json.Cursor.new(json)
+    let .Some(skills) = json_field(root, "skills") else { return .None }
+    if !json_array(skills) {
+        return .None
+    }
+
+    let levels = Map.new<str, i32>()
+    try {
+        while skills.next_elem()? is .Some(skill) {
+            let .Some(name) = field_text(skill, "name") else { continue }
+            let .Some(level) = field_int(skill, "level") else { continue }
+            if level > 0 && (field_int(skill, "rank") ?? 0) > 0 && !levels.contains(name) {
+                levels.insert(move name, level)
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+
+    let .Some(total) = levels.lookup("Overall") else { return .None }
+    let combat: Option<i32> = match (
+        levels.lookup("Attack"),
+        levels.lookup("Strength"),
+        levels.lookup("Defence"),
+        levels.lookup("Hitpoints"),
+        levels.lookup("Ranged"),
+        levels.lookup("Prayer"),
+        levels.lookup("Magic"),
+    ) {
+        (.Some(attack), .Some(strength), .Some(defence), .Some(hitpoints), .Some(ranged), .Some(prayer), .Some(magic)) => {
+            .Some(combat_level(attack, strength, defence, hitpoints, ranged, prayer, magic))
+        }
+        _ => .None
+    }
+    .Some(Levels { total: total, combat: combat })
+}
+
+priv fn group_digits(n: i32, separator: str) -> str {
+    let neg = n < 0
+    let abs_val: i64 = if neg { -(n.to_i64()) } else { n.to_i64() }
+    let digits = "$abs_val"
+    let len = digits.len()
+    let out = std.bytes.Bytes.with_capacity(len + len / 3 + 1)
+    if neg {
+        out.push_byte(45)
+    }
+    for i in 0..len {
+        let remaining = len - i
+        if i > 0 && remaining % 3 == 0 {
+            out.push_str(separator)
+        }
+        out.push_byte(digits.byte(i))
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => digits }
+}
+
+pub fn Levels.text(l: Levels, separator: str) -> str {
+    let total = group_digits(l.total, separator)
+    match l.combat {
+        .Some(combat) => "Combat $combat · Total $total"
+        .None => "Total $total"
+    }
+}
+
+pub fn Levels.format(l: Levels) -> str {
+    l.text(",")
+}
+
+priv fn short_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 10_000
+        headers_ms: 10_000
+        total_ms: 10_000
+        idle_ms: 10_000
+    }
+}
+
+pub fn hiscores_find(name: str) -> Option<Levels> needs { http.Client } fails { HiscoresError } {
+    let answer = try {
+        let req = http.ClientRequest.get("$HISCORES_URL${percent_encode(name)}")
+            .with_header("User-Agent", "JagexManager")?
+            .with_header("Accept", "application/json")?
+            .with_timeout(short_timeout())
+            .with_max_response_bytes(HISCORES_MAX_BYTES)
+        http.execute_with_redirects(req, http.RedirectConfig {})?
+    } catch {
+        _ => fail HiscoresError { message: "The hiscores could not be reached." }
+    }
+    if answer.status == 404 {
+        return .None
+    }
+    let body = read_lossy(answer.body)
+    if !answer.is_ok() || !json_whole(body) {
+        fail HiscoresError { message: "The hiscores answered ${answer.status}." }
+    }
+    hiscores_parse_json(body)
+}
+
+pub fn hiscores_fetch(player_name: str) -> Option<Levels> needs { http.Client } {
+    hiscores_find(player_name) catch { HiscoresError { .. } => .None }
+}

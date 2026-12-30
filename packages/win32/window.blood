@@ -1,0 +1,163 @@
+namespace jm.win32
+
+priv const BOX_OK: u32 = 0x0
+priv const BOX_OK_CANCEL: u32 = 0x1
+priv const BOX_ERROR: u32 = 0x10
+priv const BOX_QUESTION: u32 = 0x20
+priv const BOX_WARNING: u32 = 0x30
+priv const BOX_INFORMATION: u32 = 0x40
+priv const BOX_SECOND: u32 = 0x100
+priv const BOX_TITLE: str = "JagexManager"
+
+@derive(Copy, Eq)
+pub struct Screen {
+    pub bounds: jm.core.Area
+    pub work: jm.core.Area
+}
+
+@derive(Eq)
+pub struct Jump {
+    pub category: str
+    pub title: str
+    pub arguments: str
+}
+
+priv fn show_box(owner: u64, text: str, title: str, style: u32) -> i32 needs { Win32Sys } {
+    Win32Sys.message_box(owner, std.bytes.of_str(text), std.bytes.of_str(title), style)
+}
+
+pub fn inform(text: str) needs { Win32Sys } {
+    let _ = show_box(0, text, BOX_TITLE, BOX_OK | BOX_INFORMATION)
+}
+
+pub fn report(text: str) needs { Win32Sys } {
+    let _ = show_box(0, text, BOX_TITLE, BOX_OK | BOX_ERROR)
+}
+
+pub fn warn(owner: u64, text: str, title: str) needs { Win32Sys } {
+    let _ = show_box(owner, text, title, BOX_OK | BOX_WARNING)
+}
+
+pub fn confirm(owner: u64, text: str, title: str) -> bool needs { Win32Sys } {
+    let parent: u64 = if owner != 0 && is_visible(owner) { owner } else { 0 }
+    show_box(parent, text, title, BOX_OK_CANCEL | BOX_QUESTION | BOX_SECOND) == 1
+}
+
+pub fn show_jumps(program: str, jumps: Vec<Jump>) -> bool needs { Win32Sys } {
+    let lines: str = ""
+    for jump in jumps {
+        lines.push(jump.category)
+        lines.push("\t")
+        lines.push(jump.title)
+        lines.push("\t")
+        lines.push(jump.arguments)
+        lines.push("\n")
+    }
+    Win32Sys.jumps_show(std.bytes.of_str(program), std.bytes.of_str(lines)) != 0
+}
+
+pub fn find_window(title: str) -> u64 needs { Win32Sys } {
+    Win32Sys.find_window(std.bytes.of_str(title))
+}
+
+pub fn wake_window(hwnd: u64) needs { Win32Sys } {
+    Win32Sys.wake_window(hwnd)
+}
+
+pub fn is_visible(hwnd: u64) -> bool needs { Win32Sys } {
+    Win32Sys.window_visible(hwnd) != 0
+}
+
+pub fn is_minimised(hwnd: u64) -> bool needs { Win32Sys } {
+    Win32Sys.window_minimised(hwnd) != 0
+}
+
+pub fn minimise_window(hwnd: u64, activate: bool) needs { Win32Sys } {
+    let _ = Win32Sys.minimise_window(hwnd, if activate { 1 } else { 0 })
+}
+
+pub fn activate_window(hwnd: u64) -> bool needs { Win32Sys } {
+    Win32Sys.activate_window(hwnd) != 0
+}
+
+priv fn area_at(numbers: Vec<i32>, from: u64) -> jm.core.Area {
+    jm.core.Area {
+        left: numbers[from]
+        top: numbers[from + 1]
+        width: numbers[from + 2]
+        height: numbers[from + 3]
+    }
+}
+
+pub fn window_area(hwnd: u64) -> Option<jm.core.Area> needs { Win32Sys } {
+    let numbers = Vec.filled(4, 0i32)
+    if Win32Sys.window_area(hwnd, mut numbers) == 0 {
+        return .None
+    }
+    .Some(area_at(numbers, 0))
+}
+
+pub fn cursor() -> (i32, i32) needs { Win32Sys } {
+    let x: i32 = 0
+    let y: i32 = 0
+    Win32Sys.cursor(mut x, mut y)
+    (x, y)
+}
+
+pub fn screen_at(x: i32, y: i32) -> Option<Screen> needs { Win32Sys } {
+    let numbers = Vec.filled(8, 0i32)
+    if Win32Sys.screen_at(x, y, mut numbers) == 0 {
+        return .None
+    }
+    .Some(Screen { bounds: area_at(numbers, 0), work: area_at(numbers, 4) })
+}
+
+pub fn high_contrast() -> bool needs { Win32Sys } {
+    Win32Sys.high_contrast() != 0
+}
+
+pub fn file_exists(path: str) -> bool needs { Win32Sys } {
+    Win32Sys.file_exists(std.bytes.of_str(path)) != 0
+}
+
+pub fn utc_stamp() -> str needs { Win32Sys } {
+    let buf = Vec.filled(32, 0u8)
+    let len: u64 = 0
+    let _ = Win32Sys.utc_stamp(mut buf, mut len)
+    std.text.from_utf8(buf.slice(0, len)) catch { std.Malformed { .. } => "" }
+}
+
+pub fn error_text(code: u32) -> str needs { Win32Sys } {
+    let buf = Vec.filled(4096, 0u8)
+    let len: u64 = 0
+    if Win32Sys.error_text(code, mut buf, mut len) != 0 {
+        return ""
+    }
+    std.text.from_utf8(buf.slice(0, len)) catch { std.Malformed { .. } => "" }
+}
+
+priv fn join_path(folder: str, name: str) -> str {
+    std.path.join_in(.Windows, folder, name)
+}
+
+priv fn parent_folder(path: str) -> str {
+    std.path.parent_in(.Windows, path) catch { NotFound { .. } => "" }
+}
+
+priv fn start_error(path: str, code: u32) -> str needs { Win32Sys } {
+    let folder = parent_folder(path)
+    let reason = if code == 193 || code == 216 {
+        "The specified executable is not a valid application for this OS platform."
+    } else {
+        error_text(code)
+    }
+    "An error occurred trying to start process '$path' with working directory '$folder'. $reason"
+}
+
+pub fn io_text(e: std.sys.IoError) -> str {
+    match e.kind {
+        .Denied | .NotPermitted => "Access to the path '${e.path}' is denied."
+        .NotFound => "Could not find file '${e.path}'."
+        _ => "The process cannot access the file '${e.path}' because it is being used by another process."
+    }
+}

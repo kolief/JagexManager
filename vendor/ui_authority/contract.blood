@@ -1,0 +1,160 @@
+namespace ui.authority
+
+@derive(Copy, Eq)
+pub struct Owner { key: u64, gen: u64 }
+
+@derive(Copy, Eq)
+pub struct Mount { window: u64, parent: Option<Owner> = .None }
+
+@derive(Copy, Eq)
+pub struct Target { owner: Owner, window: u64, epoch: u64, action: u32 }
+
+@derive(Copy, Eq)
+pub struct Right { target: Target, enabled: bool }
+
+@derive(Copy, Eq)
+pub struct Slot { id: u32, schema_ver: u32 }
+
+@derive(Copy, Eq)
+pub struct Ticket { owner: Owner, slot: Slot, rev: u64 }
+
+pub struct ControlRegistry { priv state: Registry }
+
+pub fn ControlRegistry.new(owners: u64, jobs: u64) -> ControlRegistry {
+    ControlRegistry { state: Registry.new(owners, jobs) }
+}
+
+pub fn ControlRegistry.reserve(mut a: ControlRegistry, owners: u64, jobs: u64) {
+    a.state.reserve(owners, jobs)
+}
+
+pub fn ControlRegistry.attach(mut a: ControlRegistry, key: u64, at: Mount, action: u32) -> Option<Owner> {
+    a.state.attach(key, at, action)
+}
+
+pub fn ControlRegistry.move_owner(mut a: ControlRegistry, owner: Owner, to: Mount) -> bool {
+    a.state.move_owner(owner, to)
+}
+
+pub fn ControlRegistry.retire(mut a: ControlRegistry, owner: Owner) -> bool {
+    a.state.retire(owner)
+}
+
+pub fn ControlRegistry.set_enabled(mut a: ControlRegistry, owner: Owner, enabled: bool) -> bool {
+    a.state.set_enabled(owner, enabled)
+}
+
+pub fn ControlRegistry.revoke(mut a: ControlRegistry, owner: Owner) -> bool {
+    a.state.revoke(owner)
+}
+
+pub fn ControlRegistry.right(a: ControlRegistry, key: u64) -> Option<Right> { a.state.right(key) }
+
+pub fn ControlRegistry.start(mut a: ControlRegistry, owner: Owner, slot: Slot) -> Option<Ticket> {
+    a.state.start(owner, slot)
+}
+
+pub fn ControlRegistry.consume(mut a: ControlRegistry, ticket: Ticket) -> bool { a.state.consume(ticket) }
+
+@derive(Copy, Eq)
+pub struct Stamp { window: u64, rev: u64 }
+
+@derive(Copy, Eq)
+pub struct Pick { stamp: Stamp, target: Target }
+
+@derive(Copy, Eq)
+pub enum Lane { Control, Scroll }
+
+@derive(Copy)
+pub struct Region {
+    degrees: f32 = 0.0
+    pivot_x: f32 = 0.0
+    pivot_y: f32 = 0.0
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    lane: Lane = .Control
+    target: Option<Target>
+
+    clip_x: f32 = 0.0
+    clip_y: f32 = 0.0
+    clip_w: f32 = 0.0
+    clip_h: f32 = 0.0
+    r_tl: f32 = 0.0
+    r_tr: f32 = 0.0
+    r_br: f32 = 0.0
+    r_bl: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub enum FieldKind { SingleLine, MultiLine }
+
+@derive(Copy)
+pub struct GlyphStop { byte: u64, x: f32 }
+
+@derive(Copy, Eq)
+pub struct FieldRoute {
+    target: Target
+    kind: FieldKind
+    text_rev: u64
+    first_stop: u32 = 0
+    stop_count: u32 = 0
+}
+
+pub struct RouteTable {
+    stamp: Stamp
+    rows: Vec<Region> = []
+    fields: Vec<FieldRoute> = []
+    stops: Vec<GlyphStop> = []
+}
+
+@derive(Copy, Eq)
+pub struct Submission { stamp: Stamp, device_gen: u64, fence: u64 }
+
+@derive(Copy, Eq)
+pub enum Presentation { Displayed, Dropped }
+
+pub struct DisplayedLatch { priv visible: RouteTable, priv queue: Pipeline }
+
+pub fn DisplayedLatch.new(window: u64, routes: u64, stops: u64) -> DisplayedLatch {
+    reserve_frames(window, routes, stops)
+}
+
+pub fn DisplayedLatch.reserve(mut l: DisplayedLatch, routes: u64, stops: u64) {
+    grow_frames(mut l, routes, stops)
+}
+
+pub fn DisplayedLatch.prepare(mut l: DisplayedLatch, mut frame: RouteTable) -> bool {
+    prepare_frame(mut l, mut frame)
+}
+
+pub fn DisplayedLatch.submit(mut l: DisplayedLatch, receipt: Submission) -> bool {
+    submit_frame(mut l, receipt)
+}
+
+pub fn DisplayedLatch.confirm(mut l: DisplayedLatch, receipt: Submission, result: Presentation) -> bool {
+    confirm_frame(mut l, receipt, result)
+}
+
+pub fn DisplayedLatch.routes(l: DisplayedLatch) -> view RouteTable from { l } { l.visible }
+
+pub fn pick(routes: RouteTable, lane: Lane, x: f32, y: f32) -> Option<Pick> {
+    pick_region(routes.stamp, routes.rows, lane, x, y)
+}
+
+pub fn pick_below(routes: RouteTable, lane: Lane, x: f32, y: f32, before: u64) -> Option<(Pick, u64)> {
+    pick_region_below(routes.stamp, routes.rows, lane, x, y, before)
+}
+
+pub fn lookup(routes: RouteTable, key: u64, lane: Lane = .Control) -> Option<Pick> {
+    find_in_lane(routes.stamp, routes.rows, lane, key)
+}
+
+pub fn field_route(routes: RouteTable, p: Pick) -> Option<FieldRoute> {
+    find_field(routes.stamp, routes.fields, p)
+}
+
+pub fn admit(a: ControlRegistry, p: Pick) -> Option<Target> {
+    check_right(p, a.right(p.target.owner.key))
+}

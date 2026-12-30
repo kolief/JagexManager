@@ -1,0 +1,50 @@
+namespace jm.win32
+
+test "win32 ping" {
+    provide { Win32Sys } {
+        assert(Win32Sys.ping() == 1)
+    }
+}
+
+test "dpapi protect and unprotect round-trip" {
+    provide { Win32Sys } {
+        let secret = std.bytes.of_str("JagexManager secret vault payload 12345!")
+        let sealed = dpapi_protect(secret) catch {
+            Win32Error { .. } => {
+                assert(false)
+                return
+            }
+        }
+        assert(sealed.len() > secret.len())
+        assert(sealed != secret)
+
+        let plain = dpapi_unprotect(sealed) catch {
+            Win32Error { .. } => {
+                assert(false)
+                return
+            }
+        }
+        assert(plain == secret)
+    }
+}
+
+test "system_is_dark returns boolean" {
+    provide { Win32Sys } {
+        let dark = system_is_dark()
+        assert(dark || !dark)
+    }
+}
+
+test "first_day_of_week is in 0..=6" {
+    provide { Win32Sys } {
+        let day = first_day_of_week()
+        assert(day <= 6u8)
+    }
+}
+
+test "tz_offset_secs is within valid UTC range" {
+    provide { Win32Sys } {
+        let offset = tz_offset_secs()
+        assert(offset >= -50400 && offset <= 50400)
+    }
+}

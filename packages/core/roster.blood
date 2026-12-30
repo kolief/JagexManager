@@ -1,0 +1,920 @@
+namespace jm.core
+
+pub const SEARCH_FROM: u64 = 6
+pub const RECENT_SHOWN: u64 = 5
+pub const LAPSE_WARNING_DAYS: i64 = 3
+
+priv const NAMES_SHOWN: u64 = 3
+priv const SECONDS_PER_DAY: i64 = 86400
+
+@derive(Eq)
+pub struct GroupView {
+    pub name: str
+    pub character_ids: Vec<str>
+    pub character_names: Vec<str>
+    pub detail: str
+    pub playable: Vec<(str, str)> = []
+    pub running: Vec<(str, str)> = []
+}
+
+@derive(Eq)
+pub struct AccountEntry {
+    pub account: Account
+    pub expired: bool
+    pub show_hidden: bool
+    pub shown: Option<Vec<str>> = .None
+}
+
+@derive(Eq)
+pub struct UndoGroup {
+    pub name: str
+    pub member_ids: Vec<str>
+}
+
+@derive(Copy, Eq)
+pub enum Handover {
+    Ready
+    SignIn
+    Stranger
+}
+
+pub struct Roster {
+    pub accounts: Vec<AccountEntry>
+    pub sort: Sort
+    pub search: str
+    pub keep_placement: bool
+    pub levels: Map<str, Levels>
+    pub running: Map<str, i64>
+    pub warned: Set<str>
+    pub last_deleted_group: Option<UndoGroup>
+    pub busy: Set<str>
+    pub watched: Map<str, Watch>
+}
+
+priv fn char_real_name(c: Character) -> str {
+    if (c.name.len() > 0) {
+        c.name.clone()
+    } else {
+        "Unnamed character"
+    }
+}
+
+priv fn char_display_name(c: Character, pref: Preference) -> str {
+    match pref.nickname {
+        .Some(nick) => nick.clone()
+        .None => char_real_name(c)
+    }
+}
+
+priv fn pref_in_group(pref: Preference, group_name: str) -> bool {
+    for g in pref.groups {
+        if (same_text(g, group_name)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn groups_without(groups: Vec<str>, group_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in groups {
+        if (!same_text(g, group_name)) {
+            out.push(g.clone())
+        }
+    }
+    out
+}
+
+priv fn find_account_idx(r: Roster, account_id: str) -> Option<u64> {
+    let i: u64 = 0
+    while (i < r.accounts.len()) {
+        if (r.accounts[i].account.id == account_id) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn account_has_char(a: Account, char_id: str) -> Option<u64> {
+    let i: u64 = 0
+    while (i < a.characters.len()) {
+        if (a.characters[i].id == char_id) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn existing_group_name(r: Roster, group_name: str) -> str {
+    let name = clean_str(group_name) ?? group_name.clone()
+    for g in Roster.groups(r) {
+        if same_text(g.name, name) {
+            return g.name.clone()
+        }
+    }
+    name
+}
+
+priv fn store_preference(mut r: Roster, acct_idx: u64, char_id: str, move pref: Preference) {
+    let tidied = Preference.tidy(pref)
+    if (tidied.is_none()) {
+        let _ = r.accounts[acct_idx].account.preferences.shift_remove(char_id)
+    } else {
+        r.accounts[acct_idx].account.preferences.insert(char_id.clone(), move tidied)
+    }
+    rest_hidden(mut r, acct_idx)
+}
+
+priv fn holds_character(characters: Vec<Character>, char_id: str) -> bool {
+    for c in characters {
+        if c.id == char_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn kept_preferences(existing: Map<str, Preference>, characters: Vec<Character>) -> Map<str, Preference> {
+    let out: Map<str, Preference> = Map.new()
+    existing.for_each { k, v =>
+        if holds_character(characters, k) {
+            out.insert(k.clone(), v.clone())
+        }
+    }
+    out
+}
+
+priv fn update_account(mut r: Roster, idx: u64, move latest: Account) {
+    let order: Option<Vec<str>> = .None
+    if r.accounts[idx].shown is .Some(_) {
+        let ids: Vec<str> = []
+        for c in Roster.sorted_characters(r, idx) {
+            if holds_character(latest.characters, c.id) {
+                ids.push(c.id.clone())
+            }
+        }
+        for c in latest.characters {
+            if !ids.contains(c.id) {
+                ids.push(c.id.clone())
+            }
+        }
+        order = .Some(ids)
+    }
+    let gone: Vec<str> = []
+    for c in r.accounts[idx].account.characters {
+        if !holds_character(latest.characters, c.id) {
+            gone.push(c.id.clone())
+        }
+    }
+    r.accounts[idx].account = move latest
+    r.accounts[idx].shown = move order
+    for id in gone {
+        drop_row(mut r, id)
+    }
+    rest_hidden(mut r, idx)
+}
+
+priv fn rest_hidden(mut r: Roster, idx: u64) {
+    if hidden_count(r.accounts[idx].account) == 0 {
+        r.accounts[idx].show_hidden = false
+    }
+}
+
+priv fn hidden_count(account: Account) -> u64 {
+    let count: u64 = 0
+    for c in account.characters {
+        if account.preferences.get_view(c.id) is .Some(p) {
+            if p.hidden {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+priv fn drop_row(mut r: Roster, char_id: str) {
+    let _ = r.running.shift_remove(char_id)
+    let _ = r.levels.shift_remove(char_id)
+    let _ = r.watched.shift_remove(char_id)
+    let _ = r.busy.remove(char_id)
+}
+
+priv fn format_warning_names(names: Vec<str>) -> str {
+    let n = names.len()
+    if (n > NAMES_SHOWN + 1) {
+        let head: Vec<str> = []
+        let i: u64 = 0
+        while (i < NAMES_SHOWN) {
+            head.push(names[i].clone())
+            i += 1
+        }
+        let rest = n - NAMES_SHOWN
+        "${std.text.join(head, ", ")} and ${rest} others"
+    } else {
+        let head: Vec<str> = []
+        let i: u64 = 0
+        while (i + 1 < n) {
+            head.push(names[i].clone())
+            i += 1
+        }
+        "${std.text.join(head, ", ")} and ${names[n - 1]}"
+    }
+}
+
+pub fn Roster.new() -> Roster {
+    Roster {
+        accounts: []
+        sort: .Jagex
+        search: ""
+        keep_placement: true
+        levels: Map.new()
+        running: Map.new()
+        warned: Set.new()
+        last_deleted_group: .None
+        busy: Set.new()
+        watched: Map.new()
+    }
+}
+
+pub fn Roster.from_accounts(accounts: Vec<Account>) -> Roster {
+    let r = Roster.new()
+    for a in accounts {
+        r.accounts.push(AccountEntry {
+            account: a.clone()
+            expired: false
+            show_hidden: false
+        })
+    }
+    r
+}
+
+pub fn Roster.to_accounts(r: Roster) -> Vec<Account> {
+    let out: Vec<Account> = []
+    for entry in r.accounts {
+        out.push(entry.account.clone())
+    }
+    out
+}
+
+pub fn Roster.total_characters(r: Roster) -> u64 {
+    let total: u64 = 0
+    for entry in r.accounts {
+        total += entry.account.characters.len()
+    }
+    total
+}
+
+pub fn Roster.searchable(r: Roster) -> bool {
+    !is_blank(r.search) || Roster.total_characters(r) >= SEARCH_FROM
+}
+
+pub fn Roster.add_account(mut r: Roster, move acct: Account) {
+    if find_account_idx(r, acct.id) is .Some(idx) {
+        acct.preferences = kept_preferences(r.accounts[idx].account.preferences, acct.characters)
+        update_account(mut r, idx, move acct)
+        r.accounts[idx].expired = false
+    } else {
+        r.accounts.push(AccountEntry {
+            account: move acct
+            expired: false
+            show_hidden: false
+        })
+        if r.sort == .Played {
+            arrange_account(mut r, r.accounts.len() - 1)
+        }
+    }
+}
+
+pub fn Roster.remove_account(mut r: Roster, account_id: str) -> bool {
+    let .Some(idx) = find_account_idx(r, account_id) else {
+        return false
+    }
+    let ids: Vec<str> = []
+    for c in r.accounts[idx].account.characters {
+        ids.push(c.id.clone())
+    }
+    for id in ids {
+        drop_row(mut r, id)
+    }
+    r.accounts.try_remove(idx)
+    true
+}
+
+pub fn Roster.move_to(mut r: Roster, account_id: str, position: i64) -> bool {
+    let .Some(from) = find_account_idx(r, account_id) else { return false }
+    Roster.move_account(mut r, from, if position < 0 { 0 } else { position.to_u64() })
+}
+
+pub fn Roster.move_account(mut r: Roster, from_idx: u64, to_idx: u64) -> bool {
+    let len = r.accounts.len()
+    if (len == 0 || from_idx >= len) {
+        return false
+    }
+    let target = if (to_idx >= len) { len - 1 } else { to_idx }
+    if (target == from_idx) {
+        return false
+    }
+    let .Some(moved) = r.accounts.try_remove(from_idx) else {
+        return false
+    }
+    let ok = try {
+        r.accounts.insert(target, move moved)?
+        true
+    } catch {
+        NotFound { .. } => false
+    }
+    ok
+}
+
+pub fn Roster.get_preference(r: Roster, account_id: str, char_id: str) -> Preference {
+    if find_account_idx(r, account_id) is .Some(idx) {
+        if r.accounts[idx].account.preferences.get_view(char_id) is .Some(p) {
+            return p.to_owned()
+        }
+    }
+    Preference.empty()
+}
+
+pub fn Roster.set_choice(mut r: Roster, account_id: str, char_id: str, choice: Option<str>) {
+    let .Some(idx) = find_account_idx(r, account_id) else { return }
+    let .Some(_) = account_has_char(r.accounts[idx].account, char_id) else { return }
+    let pref = Roster.get_preference(r, account_id, char_id)
+    if pref.choice != choice {
+        pref.choice = choice.clone()
+        pref.options = .None
+        store_preference(mut r, idx, char_id, move pref)
+    }
+}
+
+pub fn Roster.set_launch(mut r: Roster, account_id: str, char_id: str, options: Option<str>, client: str) {
+    let .Some(idx) = find_account_idx(r, account_id) else { return }
+    let .Some(_) = account_has_char(r.accounts[idx].account, char_id) else { return }
+    let pref = Roster.get_preference(r, account_id, char_id)
+    let cleaned = clean_opt(options)
+    if cleaned.is_some() {
+        pref.choice = .Some(client.clone())
+    }
+    pref.options = move cleaned
+    store_preference(mut r, idx, char_id, move pref)
+}
+
+pub fn Roster.set_nickname(mut r: Roster, account_id: str, char_id: str, nick: Option<str>) {
+    let .Some(idx) = find_account_idx(r, account_id) else { return }
+    let .Some(cidx) = account_has_char(r.accounts[idx].account, char_id) else { return }
+    let char_name = r.accounts[idx].account.characters[cidx].name.clone()
+    let pref = Roster.get_preference(r, account_id, char_id)
+    let cleaned = clean_opt(nick)
+    pref.nickname = match cleaned {
+        .Some(s) => {
+            if (s == char_name) { .None } else { .Some(s) }
+        }
+        .None => .None
+    }
+    store_preference(mut r, idx, char_id, move pref)
+}
+
+pub fn Roster.set_options(mut r: Roster, account_id: str, char_id: str, opts: Option<str>) {
+    let .Some(idx) = find_account_idx(r, account_id) else { return }
+    let .Some(_) = account_has_char(r.accounts[idx].account, char_id) else { return }
+    let pref = Roster.get_preference(r, account_id, char_id)
+    pref.options = clean_opt(opts)
+    store_preference(mut r, idx, char_id, move pref)
+}
+
+pub fn Roster.set_note(mut r: Roster, account_id: str, char_id: str, note: Option<str>) {
+    let .Some(idx) = find_account_idx(r, account_id) else { return }
+    let .Some(_) = account_has_char(r.accounts[idx].account, char_id) else { return }
+    let pref = Roster.get_preference(r, account_id, char_id)
+    pref.note = clean_opt(note)
+    store_preference(mut r, idx, char_id, move pref)
+}
+
+pub fn Roster.set_hidden(mut r: Roster, account_id: str, char_id: str, hidden: bool) {
+    let .Some(idx) = find_account_idx(r, account_id) else { return }
+    let .Some(_) = account_has_char(r.accounts[idx].account, char_id) else { return }
+    let pref = Roster.get_preference(r, account_id, char_id)
+    pref.hidden = hidden
+    store_preference(mut r, idx, char_id, move pref)
+}
+
+pub fn Roster.set_placement(mut r: Roster, account_id: str, char_id: str, placement: Option<Placement>) {
+    let .Some(idx) = find_account_idx(r, account_id) else { return }
+    let .Some(_) = account_has_char(r.accounts[idx].account, char_id) else { return }
+    let pref = Roster.get_preference(r, account_id, char_id)
+    pref.placement = placement
+    store_preference(mut r, idx, char_id, move pref)
+}
+
+pub fn Roster.stamp_played(mut r: Roster, account_id: str, char_id: str, unix_secs: i64) {
+    let .Some(idx) = find_account_idx(r, account_id) else { return }
+    let .Some(_) = account_has_char(r.accounts[idx].account, char_id) else { return }
+    let pref = Roster.get_preference(r, account_id, char_id)
+    pref.played_unix = .Some(unix_secs)
+    pref.played_ticks = 0
+    store_preference(mut r, idx, char_id, move pref)
+}
+
+pub fn Roster.join_group(mut r: Roster, account_id: str, char_id: str, group_name: str) {
+    let .Some(_) = clean_str(group_name) else { return }
+    let .Some(idx) = find_account_idx(r, account_id) else { return }
+    let .Some(_) = account_has_char(r.accounts[idx].account, char_id) else { return }
+    let canonical = existing_group_name(r, group_name)
+    let pref = Roster.get_preference(r, account_id, char_id)
+    pref.groups.push(move canonical)
+    store_preference(mut r, idx, char_id, move pref)
+}
+
+pub fn Roster.leave_group(mut r: Roster, account_id: str, char_id: str, group_name: str) {
+    let .Some(idx) = find_account_idx(r, account_id) else { return }
+    let .Some(_) = account_has_char(r.accounts[idx].account, char_id) else { return }
+    let pref = Roster.get_preference(r, account_id, char_id)
+    pref.groups = groups_without(pref.groups, group_name)
+    store_preference(mut r, idx, char_id, move pref)
+}
+
+pub fn Roster.rename_group(mut r: Roster, old_name: str, new_name: str) {
+    if !is_blank(new_name) {
+        let _ = Roster.retitle_group(mut r, old_name, new_name)
+    }
+}
+
+pub fn Roster.retitle_group(mut r: Roster, old_name: str, new_name: str) -> str {
+    let renamed = if same_text(old_name, new_name) { new_name.clone() } else { existing_group_name(r, new_name) }
+    let i: u64 = 0
+    while (i < r.accounts.len()) {
+        let char_ids: Vec<str> = []
+        for c in r.accounts[i].account.characters {
+            if r.accounts[i].account.preferences.get_view(c.id) is .Some(pref) {
+                if (pref_in_group(pref, old_name)) {
+                    char_ids.push(c.id.clone())
+                }
+            }
+        }
+        for cid in char_ids {
+            let acct_id = r.accounts[i].account.id.clone()
+            let pref = Roster.get_preference(r, acct_id, cid)
+            let updated_groups = groups_without(pref.groups, old_name)
+            updated_groups.push(renamed.clone())
+            pref.groups = move updated_groups
+            store_preference(mut r, i, cid, move pref)
+        }
+        i += 1
+    }
+    renamed
+}
+
+pub fn Roster.members(r: Roster, group_name: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for ai in 0..r.accounts.len() {
+        let account_id = r.accounts[ai].account.id.clone()
+        for c in Roster.sorted_characters(r, ai) {
+            if pref_in_group(Roster.get_preference(r, account_id, c.id), group_name) {
+                out.push((account_id.clone(), c.id.clone()))
+            }
+        }
+    }
+    out
+}
+
+pub fn Roster.delete_group(mut r: Roster, group_name: str) -> bool {
+    let canonical: Option<str> = .None
+    let member_ids: Vec<str> = []
+    let i: u64 = 0
+    while (i < r.accounts.len()) {
+        for c in r.accounts[i].account.characters {
+            if r.accounts[i].account.preferences.get_view(c.id) is .Some(pref) {
+                for g in pref.groups {
+                    if (same_text(g, group_name)) {
+                        if canonical is .None {
+                            canonical = .Some(g.clone())
+                        }
+                        member_ids.push(c.id.clone())
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    let .Some(found_name) = canonical else {
+        return false
+    }
+    r.last_deleted_group = .Some(UndoGroup {
+        name: found_name
+        member_ids: member_ids.clone()
+    })
+    let j: u64 = 0
+    while (j < r.accounts.len()) {
+        let char_ids: Vec<str> = []
+        for c in r.accounts[j].account.characters {
+            if r.accounts[j].account.preferences.get_view(c.id) is .Some(pref) {
+                if (pref_in_group(pref, group_name)) {
+                    char_ids.push(c.id.clone())
+                }
+            }
+        }
+        for cid in char_ids {
+            let acct_id = r.accounts[j].account.id.clone()
+            let pref = Roster.get_preference(r, acct_id, cid)
+            pref.groups = groups_without(pref.groups, group_name)
+            store_preference(mut r, j, cid, move pref)
+        }
+        j += 1
+    }
+    true
+}
+
+pub fn Roster.undo_delete_group(mut r: Roster) -> bool {
+    let undo_opt = std.mem.replace(mut r.last_deleted_group, .None)
+    let .Some(undo) = undo_opt else {
+        return false
+    }
+    for cid in undo.member_ids {
+        let acct_id_opt: Option<str> = .None
+        for entry in r.accounts {
+            if account_has_char(entry.account, cid) is .Some(_) {
+                acct_id_opt = .Some(entry.account.id.clone())
+            }
+        }
+        if acct_id_opt is .Some(aid) {
+            Roster.join_group(mut r, aid, cid, undo.name)
+        }
+    }
+    true
+}
+
+pub fn Roster.import_preferences(mut r: Roster, prefs: Map<str, Preference>) {
+    let _ = Roster.import(mut r, prefs)
+}
+
+pub fn Roster.import(mut r: Roster, prefs: Map<str, Preference>) -> u64 {
+    let matched: u64 = 0
+    let i: u64 = 0
+    while (i < r.accounts.len()) {
+        let char_ids: Vec<str> = []
+        for c in r.accounts[i].account.characters {
+            if (prefs.contains(c.id)) {
+                char_ids.push(c.id.clone())
+            }
+        }
+        for cid in char_ids {
+            if prefs.get_view(cid) is .Some(incoming) {
+                let acct_id = r.accounts[i].account.id.clone()
+                let current = Roster.get_preference(r, acct_id, cid)
+                let merged = Preference {
+                    choice: incoming.choice.clone()
+                    nickname: incoming.nickname.clone()
+                    options: incoming.options.clone()
+                    hidden: incoming.hidden
+                    played_unix: current.played_unix
+                    groups: incoming.groups.clone()
+                    note: incoming.note.clone()
+                    placement: current.placement
+                    playtime: current.playtime.clone()
+                    played_ticks: current.played_ticks
+                }
+                store_preference(mut r, i, cid, move merged)
+                matched += 1
+            }
+        }
+        i += 1
+    }
+    matched
+}
+
+pub fn Roster.groups(r: Roster) -> Vec<GroupView> {
+    let views: Vec<GroupView> = []
+    for entry in r.accounts {
+        for c in entry.account.characters {
+            let pref = entry.account.preferences.lookup(c.id) ?? Preference.empty()
+            for g in pref.groups {
+                let at: u64 = 0
+                while at < views.len() && !same_text(views[at].name, g) {
+                    at += 1
+                }
+                if at == views.len() {
+                    views.push(GroupView { name: g.clone(), character_ids: [], character_names: [], detail: "" })
+                }
+                let seat = (entry.account.id.clone(), c.id.clone())
+                views[at].character_ids.push(c.id.clone())
+                views[at].character_names.push(char_display_name(c, pref))
+                if r.running.contains(c.id) {
+                    views[at].running.push(move seat)
+                } else if !r.busy.contains(c.id) {
+                    views[at].playable.push(move seat)
+                }
+            }
+        }
+    }
+    for i in 0..views.len() {
+        views[i].detail = std.text.join(views[i].character_names, " · ")
+    }
+    views.sort_by { a, b => order_text(a.name, b.name) }
+    views
+}
+
+pub fn Roster.find_character(r: Roster, target: str) -> Option<(str, str)> {
+    let named: Option<(str, str)> = .None
+    for (account_id, c) in Roster.rows(r) {
+        if c.id == target {
+            return .Some((account_id.clone(), c.id.clone()))
+        }
+        if named is .None {
+            let shown = char_display_name(c, Roster.get_preference(r, account_id, c.id))
+            if same_text(shown, target) || same_text(char_real_name(c), target) {
+                named = .Some((account_id.clone(), c.id.clone()))
+            }
+        }
+    }
+    named
+}
+
+pub fn Roster.rows(r: Roster) -> Vec<(str, Character)> {
+    let out: Vec<(str, Character)> = []
+    for ai in 0..r.accounts.len() {
+        for c in Roster.sorted_characters(r, ai) {
+            out.push((r.accounts[ai].account.id.clone(), c.clone()))
+        }
+    }
+    out
+}
+
+pub fn Roster.find_group(r: Roster, name: str) -> Option<GroupView> {
+    let groups = Roster.groups(r)
+    for g in groups {
+        if (same_text(g.name, name)) {
+            return .Some(GroupView {
+                name: g.name.clone()
+                character_ids: g.character_ids.clone()
+                character_names: g.character_names.clone()
+                detail: g.detail.clone()
+            })
+        }
+    }
+    .None
+}
+
+pub fn Roster.character_matches_search(r: Roster, account_id: str, char_id: str) -> bool {
+    let .Some(idx) = find_account_idx(r, account_id) else {
+        return false
+    }
+    let .Some(cidx) = account_has_char(r.accounts[idx].account, char_id) else {
+        return false
+    }
+    let .Some(query) = clean_str(r.search) else {
+        return true
+    }
+    let c = r.accounts[idx].account.characters[cidx].clone()
+    let pref = Roster.get_preference(r, account_id, char_id)
+    let disp = char_display_name(c, pref)
+    let real = char_real_name(c)
+    if (holds_text(disp, query) || holds_text(real, query)) {
+        return true
+    }
+    if pref.note is .Some(n) {
+        if (holds_text(n, query)) {
+            return true
+        }
+    }
+    let listed = !pref.hidden || r.accounts[idx].show_hidden || r.running.contains(char_id)
+    if (listed && holds_text(r.accounts[idx].account.name, query)) {
+        return true
+    }
+    false
+}
+
+priv fn later_played(a: Preference, b: Preference) -> Ordering {
+    match (a.played_unix, b.played_unix) {
+        (.Some(ta), .Some(tb)) => {
+            if ta > tb || (ta == tb && a.played_ticks > b.played_ticks) {
+                .Less
+            } else if ta < tb || a.played_ticks < b.played_ticks {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        (.Some(_), .None) => .Less
+        (.None, .Some(_)) => .Greater
+        (.None, .None) => .Equal
+    }
+}
+
+priv fn by_played(account: Account) -> Vec<Character> {
+    let chars = account.characters.clone()
+    chars.sort_by { a, b =>
+        later_played(
+            account.preferences.lookup(a.id) ?? Preference.empty(),
+            account.preferences.lookup(b.id) ?? Preference.empty(),
+        )
+    }
+    chars
+}
+
+pub fn Roster.sorted_characters(r: Roster, account_idx: u64) -> Vec<Character> {
+    if account_idx >= r.accounts.len() {
+        return []
+    }
+    if r.sort == .Jagex {
+        return r.accounts[account_idx].account.characters.clone()
+    }
+    let .Some(shown) = r.accounts[account_idx].shown else {
+        return by_played(r.accounts[account_idx].account)
+    }
+    let out: Vec<Character> = []
+    for id in shown {
+        for c in r.accounts[account_idx].account.characters {
+            if c.id == id {
+                out.push(c.clone())
+            }
+        }
+    }
+    for c in r.accounts[account_idx].account.characters {
+        if !shown.contains(c.id) {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+priv fn arrange_account(mut r: Roster, idx: u64) {
+    if r.sort == .Jagex {
+        r.accounts[idx].shown = .None
+        return
+    }
+    let ids: Vec<str> = []
+    for c in by_played(r.accounts[idx].account) {
+        ids.push(c.id.clone())
+    }
+    r.accounts[idx].shown = .Some(ids)
+}
+
+pub fn Roster.arrange(mut r: Roster) {
+    for i in 0..r.accounts.len() {
+        arrange_account(mut r, i)
+    }
+}
+
+pub fn Roster.set_sort(mut r: Roster, sort: Sort) {
+    if r.sort != sort {
+        r.sort = sort
+        Roster.arrange(mut r)
+    }
+}
+
+pub fn Roster.set_search(mut r: Roster, text: str) {
+    r.search = trim_text(text)
+}
+
+pub fn Roster.set_show_hidden(mut r: Roster, account_id: str, shown: bool) {
+    if find_account_idx(r, account_id) is .Some(idx) {
+        r.accounts[idx].show_hidden = shown
+    }
+}
+
+pub fn Roster.visible(r: Roster, account_id: str, char_id: str) -> bool {
+    if is_blank(r.search) {
+        let .Some(idx) = find_account_idx(r, account_id) else { return false }
+        return is_listed(r, idx, char_id)
+    }
+    Roster.character_matches_search(r, account_id, char_id)
+}
+
+priv fn is_listed(r: Roster, idx: u64, char_id: str) -> bool {
+    let hidden = match r.accounts[idx].account.preferences.get_view(char_id) {
+        .Some(p) => p.hidden
+        .None => false
+    }
+    !hidden || r.accounts[idx].show_hidden || r.running.contains(char_id)
+}
+
+pub fn Roster.matched(r: Roster) -> bool {
+    if is_blank(r.search) {
+        return true
+    }
+    for (account_id, c) in Roster.rows(r) {
+        if Roster.visible(r, account_id, c.id) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Roster.groups_offered(r: Roster) -> bool {
+    is_blank(r.search) && !Roster.groups(r).is_empty()
+}
+
+pub fn Roster.recent(r: Roster) -> Vec<(str, str)> {
+    let played: Vec<(str, str, Preference)> = []
+    for (account_id, c) in Roster.rows(r) {
+        let pref = Roster.get_preference(r, account_id, c.id)
+        if pref.played_unix.is_some() && !pref.hidden {
+            played.push((account_id.clone(), c.id.clone(), move pref))
+        }
+    }
+    played.sort_by { a, b => later_played(a.2, b.2) }
+    let out: Vec<(str, str)> = []
+    for i in 0..played.len() {
+        if i < RECENT_SHOWN {
+            out.push((played[i].0.clone(), played[i].1.clone()))
+        }
+    }
+    out
+}
+
+pub fn Roster.running_rows(r: Roster) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (account_id, c) in Roster.rows(r) {
+        if r.running.contains(c.id) {
+            out.push((account_id.clone(), c.id.clone()))
+        }
+    }
+    out
+}
+
+pub fn Roster.prune(mut r: Roster, names: Vec<str>) -> bool {
+    let changed = false
+    for i in 0..r.accounts.len() {
+        let kept: Map<str, Preference> = Map.new()
+        r.accounts[i].account.preferences.for_each { id, p =>
+            let pref = p.clone()
+            if p.choice is .Some(choice) {
+                if !names.contains(choice) {
+                    pref.choice = .None
+                    pref.options = .None
+                    changed = true
+                }
+            }
+            if !pref.is_none() {
+                kept.insert(id.clone(), move pref)
+            }
+        }
+        r.accounts[i].account.preferences = move kept
+        rest_hidden(mut r, i)
+    }
+    changed
+}
+
+pub fn Roster.take_membership_warning(mut r: Roster, now_unix: i64) -> Option<str> {
+    let names: Vec<str> = []
+    let days: str = ""
+    for ai in 0..r.accounts.len() {
+        if r.accounts[ai].expired {
+            continue
+        }
+        let account_id = r.accounts[ai].account.id.clone()
+        for c in Roster.sorted_characters(r, ai) {
+            let pref = Roster.get_preference(r, account_id, c.id)
+            let .Some(m) = c.membership else { continue }
+            let .Some(ends) = m.ends_unix else { continue }
+            if pref.hidden || !m.lapsing(now_unix) {
+                continue
+            }
+            let key = "${c.id}:${ends}.${m.ends_ticks}"
+            if r.warned.contains(key) {
+                continue
+            }
+            r.warned.insert(move key)
+            names.push(char_display_name(c, pref))
+            days = m.days_left(now_unix) ?? ""
+        }
+    }
+    if names.is_empty() {
+        return .None
+    }
+    if names.len() == 1 {
+        return .Some("Membership for ${names[0]} ends in ${days} and will not renew.")
+    }
+    .Some("Memberships for ${format_warning_names(names)} end within ${LAPSE_WARNING_DAYS} days and will not renew.")
+}
+
+pub fn Roster.check_handover(r: Roster, account_id: str, launcher_subject: Option<str>) -> Handover {
+    let .Some(idx) = find_account_idx(r, account_id) else {
+        return .SignIn
+    }
+    let owner_is_target = false
+    let owner_known = false
+    if launcher_subject is .Some(sub) {
+        if find_account_idx(r, sub) is .Some(_) {
+            owner_known = true
+            if (sub == account_id) {
+                owner_is_target = true
+            }
+        }
+    }
+    if (r.accounts[idx].account.credentials.is_none() && !owner_is_target) {
+        return .SignIn
+    }
+    if (launcher_subject.is_some() && !owner_known) {
+        return .Stranger
+    }
+    .Ready
+}
+
+pub fn Roster.check(r: Roster, account_id: str, held: Option<Credentials>) -> Handover {
+    match held {
+        .Some(creds) => Roster.check_handover(r, account_id, .Some(held_subject(creds)))
+        .None => Roster.check_handover(r, account_id, .None)
+    }
+}

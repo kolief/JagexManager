@@ -1,0 +1,286 @@
+namespace jm.core
+
+priv const HDOS: str = "C:\\Games\\HDOS\\hdos.exe"
+priv const RS3_ARGUMENTS: str = "--configURI https://www.runescape.com/k=5/l=0/jav_config.ws"
+
+priv fn with_clients(paths: Vec<str>) -> Settings {
+    let s = Settings.defaults()
+    for path in paths {
+        let _ = s.add_client(path, sample_known())
+    }
+    s
+}
+
+priv fn with_options(name: str, text: str) -> Settings {
+    let s = Settings.defaults()
+    s.set_options(name, text)
+    s
+}
+
+priv fn read_choices(content: str) -> Settings {
+    Settings.from_json(content, sample_known())
+}
+
+priv fn client_names(programs: Vec<Program>) -> str {
+    let out: Vec<str> = []
+    for p in programs {
+        out.push(p.name.clone())
+    }
+    std.text.join(out, ",")
+}
+
+priv fn arguments_of(s: Settings, name: str, own: Option<str>) -> str {
+    s.find_program(sample_known(), .Some(name.clone()), own).arguments.clone()
+}
+
+test "settings start with RuneLite, its colours and the game font" {
+    let s = Settings.defaults()
+    assert(s.default_client == "RuneLite")
+    assert(s.custom.is_empty() && s.options.is_empty())
+    assert(s.theme == .RuneLite)
+    assert(s.use_game_font && s.check_updates && !s.use_tray)
+    assert(s.warn_membership)
+    assert(s.sort == .Jagex)
+    assert(s.gap == 5)
+    assert(s.keep_placement && s.show_levels && !s.use_hotkeys)
+}
+
+test "settings save readable names and load them back" {
+    let s = with_clients([HDOS, "C:\\Games\\Other\\client.exe"])
+    s.default_client = "hdos"
+    s.theme = .Dark
+    s.use_game_font = false
+    s.check_updates = false
+    s.use_tray = true
+    s.warn_membership = false
+    s.sort = .Played
+    s.gap = 10
+    s.set_options("RuneLite", "--profile=Main")
+    provide { std.sys.MemFs } {
+        assert(Settings.load("/nested/settings.json", sample_known()) == Settings.defaults())
+        s.save("/nested/settings.json")?
+        let text = std.sys.Fs.read_text("/nested/settings.json")?
+        assert(text.contains("\"Theme\": \"Dark\""))
+        assert(!text.contains("Installed") && !text.contains("Status") && !text.contains("Arguments"))
+        assert(Settings.same(Settings.load("/nested/settings.json", sample_known()), s))
+        assert(!std.sys.Fs.exists("/nested/settings.json.tmp")?)
+    }
+}
+
+test "added clients are offered after the known ones" {
+    let s = with_clients([HDOS, "C:\\Games\\Other\\client.exe"])
+    assert(client_names(s.programs(sample_known())) == "RuneLite,Old School RuneScape,RuneScape 3,hdos,client")
+    assert(s.names(sample_known()) == ["RuneLite", "Old School RuneScape", "RuneScape 3", "hdos", "client"])
+    assert(s.find_program(sample_known(), .Some("hdos"), .None).path == HDOS)
+    assert(s.removable("hdos"))
+    assert(!s.removable("RuneLite"))
+}
+
+test "adding names a client after its program" {
+    let s = Settings.defaults()
+    assert(s.add_client(HDOS, sample_known()) == "hdos")
+    assert(s.default_client == "RuneLite")
+    assert(s.custom == [Program { name: "hdos", path: HDOS.clone(), arguments: "" }])
+    let once = s.clone()
+    assert(s.add_client(fold_text(HDOS), sample_known()) == "hdos")
+    assert(s == once)
+}
+
+test "adding a known program keeps its name however it is written" {
+    let path = sample_known()[0].path.clone()
+    let s = Settings.defaults()
+    assert(s.add_client(fold_text(path), sample_known()) == "RuneLite")
+    let turned = path.replace("\\", "/")
+    assert(s.add_client(" $turned ", sample_known()) == "RuneLite")
+    assert(s == Settings.defaults())
+}
+
+test "added clients without a name or with a taken one" {
+    for (path, name) in [
+        ("C:\\Games\\.exe", "Client"),
+        ("C:\\Games\\ .exe", "Client"),
+        ("C:\\Elsewhere\\hdos.exe", "hdos 2"),
+        ("C:\\Elsewhere\\RuneLite.exe", "RuneLite 2"),
+        ("C:\\Elsewhere\\runescape 3.exe", "runescape 3 2"),
+    ] {
+        let s = with_clients([HDOS])
+        assert(s.add_client(path, sample_known()) == name)
+    }
+}
+
+test "removing a client forgets its options and falls back to RuneLite" {
+    let s = with_clients([HDOS, "C:\\Games\\Other\\client.exe"])
+    s.default_client = "hdos"
+    s.set_options("hdos", "--fast")
+    s.set_options("client", "--kept")
+    s.remove_client("hdos")
+    assert(client_names(s.custom) == "client")
+    assert(s.default_client == "RuneLite")
+    assert(s.options.keys() == ["client"])
+}
+
+test "removing leaves another default and known clients alone" {
+    let s = with_clients([HDOS])
+    s.default_client = "Old School RuneScape"
+    let before = s.clone()
+    s.remove_client("RuneLite")
+    s.remove_client("No such client")
+    assert(s == before)
+    s.remove_client("hdos")
+    assert(s.default_client == "Old School RuneScape")
+}
+
+test "launch options are added to a client's own arguments" {
+    let s = with_clients([HDOS])
+    s.set_options("RuneLite", "--profile=Main")
+    s.set_options("RuneScape 3", "--extra")
+    s.set_options("hdos", "--fast")
+    assert(arguments_of(s, "RuneLite", .None) == "--profile=Main")
+    assert(arguments_of(s, "RuneScape 3", .None) == "$RS3_ARGUMENTS --extra")
+    assert(arguments_of(s, "hdos", .None) == "--fast")
+    assert(arguments_of(s, "Old School RuneScape", .None) == "")
+    assert(arguments_of(s, "RuneLite", .Some("--profile=Iron")) == "--profile=Iron")
+    assert(arguments_of(s, "RuneScape 3", .Some("--safe")) == "$RS3_ARGUMENTS --safe")
+    assert(arguments_of(s, "No such client", .Some("--profile=Iron")) == "--profile=Iron")
+}
+
+test "clearing launch options forgets them" {
+    let s = with_options("RuneLite", "--profile=Main")
+    s.set_options("RuneLite", "")
+    assert(s == Settings.defaults())
+}
+
+test "switching client keeps what was typed for the one left" {
+    let s = with_options("RuneScape 3", "--kept")
+    let same = s.clone()
+    same.switch_client("RuneLite", "")
+    assert(same == s)
+    s.switch_client("RuneScape 3", "--profile=Main")
+    assert(s.default_client == "RuneScape 3")
+    assert(s.options.lookup("RuneLite") == .Some("--profile=Main"))
+    assert(s.options.lookup("RuneScape 3") == .Some("--kept"))
+}
+
+test "an unknown client name means the default" {
+    let s = Settings.defaults()
+    s.default_client = "Old School RuneScape"
+    assert(s.find_program(sample_known(), .None, .None).name == "Old School RuneScape")
+    assert(s.find_program(sample_known(), .Some("No such client"), .None).name == "Old School RuneScape")
+    s.default_client = "No such client"
+    assert(s.find_program(sample_known(), .None, .None).name == "RuneLite")
+    assert(read_choices("{\"Default\":\"runelite\"}").default_client == "RuneLite")
+}
+
+test "settings are the same when their contents are" {
+    let one = with_clients([HDOS])
+    one.set_options("RuneLite", "--a")
+    one.set_options("hdos", "--b")
+    let two = with_clients([HDOS])
+    two.set_options("hdos", "--b")
+    two.set_options("RuneLite", "--a")
+    assert(Settings.same(one, two))
+    two.set_options("RuneLite", "--c")
+    assert(!Settings.same(one, two))
+    two.set_options("RuneLite", "--a")
+    two.set_options("RuneScape 3", "--x")
+    assert(!Settings.same(one, two))
+}
+
+test "older settings become a chosen client" {
+    let path = fold_text(sample_known()[0].path).replace("\\", "\\\\")
+    let lite = with_options("RuneLite", "--profile=Main")
+    lite.theme = .Dark
+    assert(read_choices("{\"ClientPath\":\"$path\",\"Arguments\":\"--profile=Main\",\"Theme\":\"Dark\"}") == lite)
+
+    let added = read_choices("{\"ClientPath\":\"C:\\\\Games\\\\HDOS\\\\hdos.exe\",\"Arguments\":\"--fast\"}")
+    assert(added.default_client == "hdos")
+    let found = added.find_program(sample_known(), .None, .None)
+    assert(found.path == HDOS && found.arguments == "--fast")
+
+    let official = sample_known()[1].path.replace("\\", "\\\\")
+    let expected = with_options("Old School RuneScape", "--x")
+    expected.default_client = "Old School RuneScape"
+    assert(read_choices("{\"ClientPath\":\"$official\",\"Arguments\":\"--x\"}") == expected)
+
+    assert(read_choices("{\"ClientPath\":\"  \",\"Arguments\":\" --profile=Main \"}") == with_options("RuneLite", "--profile=Main"))
+}
+
+test "old members are ignored once new ones are written" {
+    let expected = with_options("RuneLite", "--keep")
+    expected.default_client = "Old School RuneScape"
+    assert(read_choices("{\"Default\":\"Old School RuneScape\",\"ClientPath\":\"C:\\\\Games\\\\other.exe\",\"Arguments\":\"--old\",\"Options\":{\"RuneLite\":\"--keep\"}}") == expected)
+    assert(read_choices("{\"Options\":{\"ghost\":\"--later\",\"RuneLite\":\" --profile=Main \"}}") == with_options("RuneLite", "--profile=Main"))
+}
+
+test "one unreadable member does not cost the others" {
+    let entry = "{\"Name\":\"hdos\",\"Path\":\"C:\\\\Games\\\\HDOS\\\\hdos.exe\"}"
+    for content in [
+        "{\"Custom\":[$entry]}",
+        "{\"Custom\":[{\"Name\":\"hdos\",\"Path\":\"C:\\\\Games\\\\HDOS\\\\hdos.exe\",\"Arguments\":\"ignored\"}],\"Theme\":\"Sepia\",\"UseGameFont\":null,\"Options\":7}",
+        "{\"Custom\":[$entry],\"Theme\":\"3\"}",
+        "{\"Custom\":[$entry],\"Theme\":\"Light, Dark\"}",
+        "{\"Custom\":[$entry],\"UseGameFont\":\"yes\",\"Default\":\"No such client\"}",
+        "{\"Custom\":[$entry],\"Default\":\"\\uD800\",\"Options\":{\"RuneLite\":7,\"hdos\":\"\",\"RuneScape 3\":\"\\uD800\"}}",
+    ] {
+        assert(read_choices(content) == with_clients([HDOS]))
+    }
+    for other in [
+        "7",
+        "null",
+        "{\"Name\":\"hdos\"}",
+        "{\"Path\":\"C:\\\\x.exe\"}",
+        "{\"Name\":\" \",\"Path\":\"C:\\\\x.exe\"}",
+        "{\"Name\":\"runelite \",\"Path\":\"C:\\\\x.exe\"}",
+        "{\"Name\":\"HDOS\",\"Path\":\"C:\\\\twice.exe\"}",
+    ] {
+        assert(read_choices("{\"Custom\":[$entry,$other]}") == with_clients([HDOS]))
+    }
+}
+
+test "an unusable settings file gives defaults" {
+    for content in ["not json", "[]", "null", "{}", "{\"Custom\":\"hdos\"}"] {
+        assert(read_choices(content) == Settings.defaults())
+    }
+}
+
+test "gap is one of the offered waits" {
+    let cases: Vec<(str, i32)> = [("0", 0), ("20", 20), ("-4", 5), ("7", 5), ("9000", 5), ("\"ten\"", 5), ("2.5", 5)]
+    for (written, gap) in cases {
+        assert(read_choices("{\"Gap\":$written}").gap == gap)
+    }
+}
+
+test "window, hotkey and level choices load or fall back" {
+    let s = read_choices("{\"Default\":\"RuneLite\",\"KeepPlacement\":false,\"UseHotkeys\":true,\"ShowLevels\":false}")
+    assert(!s.keep_placement && s.use_hotkeys && !s.show_levels)
+    assert(s != Settings.defaults())
+    let loose = read_choices("{\"Default\":\"RuneLite\",\"KeepPlacement\":\"no\",\"UseHotkeys\":1,\"ShowLevels\":null,\"Sort\":\"Random\"}")
+    assert(loose == Settings.defaults())
+}
+
+test "known clients have full paths and their own arguments" {
+    let known = sample_known()
+    assert(client_names(known) == "RuneLite,Old School RuneScape,RuneScape 3")
+    for p in known {
+        assert(is_full_path(p.path) && p.path.ends_with(".exe"))
+        assert(p.arguments == (if p.name == "RuneScape 3" { RS3_ARGUMENTS } else { "" }))
+    }
+}
+
+test "installed means a file at a full path" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("jm_core_")?
+        defer std.r#test.TempDir.close(move folder)?
+        let path = folder.join("client.exe")?.replace("/", "\\")
+        let program = Program { name: "Test", path: path.clone(), arguments: "" }
+        assert(!program.installed())
+        assert(program.status() == "Not found: $path")
+        assert(!Program { name: "Test", path: "", arguments: "" }.installed())
+        std.sys.write_text(path, "")?
+        assert(program.installed())
+        assert(program.status() == path)
+        for partial in ["notepad.exe", "C:notepad.exe", "\\Windows\\notepad.exe", "..\\notepad.exe"] {
+            assert(!Program { name: "Test", path: partial.clone(), arguments: "" }.installed())
+        }
+    }
+}

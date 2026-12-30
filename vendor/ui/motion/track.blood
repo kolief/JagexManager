@@ -1,0 +1,396 @@
+namespace ui.motion
+
+priv const CLOCK_SCALE_ONE: u64 = 1000
+
+pub const CLOCK_MAX_SCALE_MILLI: u32 = 100_000
+
+pub const DEFAULT_TOLERANCE: f32 = 0.001
+priv const SCOPE_SALT: str = "ui.motion.Scope.v1"
+priv const SCOPE_MIX: u64 = 0x9E3779B97F4A7C15u64
+priv const NS_PER_S_F32: f32 = 1_000_000_000.0
+priv const NS_PER_S_F64: f64 = 1_000_000_000.0
+priv const MAX_U64_F64: f64 = 1.844674407370955e19
+
+priv fn finite_or(v: f32, fallback: f32) -> f32 { if std.f32.is_finite(v) { v } else { fallback } }
+
+priv fn clamp_scale(scale_milli: u32) -> u32 {
+    if scale_milli > CLOCK_MAX_SCALE_MILLI { CLOCK_MAX_SCALE_MILLI } else { scale_milli }
+}
+
+priv fn clamp_range(v: f32, min: f32, max: f32) -> f32 {
+    let min_ok = std.f32.is_finite(min)
+    let max_ok = std.f32.is_finite(max)
+    if min_ok && max_ok {
+        let a = if min <= max { min } else { max }
+        let b = if min <= max { max } else { min }
+        if v < a { a } else if v > b { b } else { v }
+    } else if min_ok && v < min { min } else if max_ok && v > max { max } else { v }
+}
+
+priv fn fallback_curve(fallback: Option<motion.Spring>) -> Curve {
+    match fallback { .Some(s) => .Spring(s), .None => .Snap }
+}
+
+@derive(Eq, Show, Copy)
+pub enum Channel {
+    Geometry
+
+    Fade
+
+    Scroll
+
+    Reveal
+}
+
+@derive(Eq, Show, Copy)
+pub enum Phase {
+    Enter
+
+    Exit
+}
+
+@derive(Eq, Show, Copy)
+pub enum Curve {
+    Inherit
+
+    Snap
+
+    Spring(motion.Spring)
+
+    Rate(f32)
+
+    Clamp { min: f32, max: f32 }
+}
+
+pub fn Curve.resolve(
+    c: Curve, pref: ui.MotionPref, channel: Channel, fallback: Option<motion.Spring>,
+) -> Curve {
+    match pref {
+        ui.MotionPref.Instant => match c { .Clamp { min, max } => .Clamp { min, max }, _ => .Snap }
+        ui.MotionPref.Reduced => {
+            match channel {
+                .Fade | .Scroll | .Reveal => match c { .Inherit => fallback_curve(fallback), _ => c }
+                .Geometry => match c { .Clamp { min, max } => .Clamp { min, max }, _ => .Snap }
+            }
+        }
+        ui.MotionPref.Full => match c { .Inherit => fallback_curve(fallback), _ => c }
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub struct Pair { enter: Curve = .Inherit, exit: Curve = .Inherit }
+
+pub fn Pair.both(c: Curve) -> Pair { Pair { enter: c, exit: c } }
+
+pub fn Pair.from_token(t: motion.Token) -> Pair {
+    Pair { enter: .Spring(t.enter), exit: .Spring(t.exit) }
+}
+
+pub fn Pair.curve(p: Pair, phase: Phase) -> Curve {
+    match phase { .Enter => p.enter, .Exit => p.exit }
+}
+
+@derive(Eq, Show, Copy)
+pub struct Clock {
+    priv now_ns: u64 = 0
+    priv paused: bool = false
+    priv scale_milli: u32 = 1000
+    priv raw_last_ns: u64 = 0
+    priv has_raw: bool = false
+    priv frac_rem: u64 = 0
+}
+
+pub fn Clock.new(now_ns: u64) -> Clock { Clock { now_ns } }
+
+priv fn clock_saturate(mut c: Clock) -> u64 { c.now_ns = std.u64.MAX; c.frac_rem = 0; c.now_ns }
+
+pub fn Clock.advance(mut c: Clock, raw_ns: u64) -> u64 {
+    if !c.has_raw { c.raw_last_ns = raw_ns; c.has_raw = true; return c.now_ns }
+    if raw_ns <= c.raw_last_ns { return c.now_ns }
+    let raw_dt: u64 = raw_ns - c.raw_last_ns
+    c.raw_last_ns = raw_ns
+    if c.paused || c.scale_milli == 0 { return c.now_ns }
+    let scale: u64 = clamp_scale(c.scale_milli).to_u64()
+    let q: u64 = raw_dt / CLOCK_SCALE_ONE
+    let r: u64 = raw_dt % CLOCK_SCALE_ONE
+
+    let rem_num: u64 = r * scale + c.frac_rem
+    let carry: u64 = rem_num / CLOCK_SCALE_ONE
+    let next_rem: u64 = rem_num % CLOCK_SCALE_ONE
+    if q > std.u64.MAX / scale { return clock_saturate(mut c) }
+    let whole: u64 = q * scale
+    if whole > std.u64.MAX - carry { return clock_saturate(mut c) }
+    let scaled: u64 = whole + carry
+    if scaled > std.u64.MAX - c.now_ns { return clock_saturate(mut c) }
+    c.now_ns = c.now_ns + scaled
+    c.frac_rem = next_rem
+    c.now_ns
+}
+
+pub fn Clock.step(mut c: Clock, dt_ns: u64) -> u64 {
+    if dt_ns > std.u64.MAX - c.now_ns { return clock_saturate(mut c) }
+    c.now_ns = c.now_ns + dt_ns
+    c.now_ns
+}
+
+pub fn Clock.pause(mut c: Clock) { c.paused = true }
+
+pub fn Clock.resume(mut c: Clock) { c.paused = false }
+
+pub fn Clock.toggle(mut c: Clock) { c.paused = !c.paused }
+
+pub fn Clock.set_scale(mut c: Clock, scale_milli: u32) { c.scale_milli = clamp_scale(scale_milli) }
+
+pub fn Clock.now_ns(c: Clock) -> u64 { c.now_ns }
+
+pub fn Clock.is_paused(c: Clock) -> bool { c.paused }
+
+pub fn Clock.scale_milli(c: Clock) -> u32 { c.scale_milli }
+
+pub fn Clock.is_frozen(c: Clock) -> bool { c.paused || c.scale_milli == 0 }
+
+@derive(Eq, Hash, Show, Copy)
+pub struct Scope { priv bits: u64 }
+
+pub fn Scope.new(name: str) -> Scope { Scope { bits: ui.key(SCOPE_SALT).child(name).bits } }
+
+pub fn Scope.child(s: Scope, name: str) -> Scope {
+    let base = if s.bits == 0 { ui.key(SCOPE_SALT) } else { ui.Id { bits: s.bits } }
+    Scope { bits: base.child(name).bits }
+}
+
+pub fn Scope.qualify(s: Scope, id: ui.Id) -> ui.Id {
+    if id == ui.NO_KEY { return ui.NO_KEY }
+    let mixed: u64 = std.rand.splitmix_mix(std.u64.rotate_left(s.bits, 17) ^ std.rand.splitmix_mix(id.bits ^ SCOPE_MIX))
+    let safe: u64 = if mixed == 0 { 1 } else { mixed }
+    let out: u64 = if safe == id.bits { if safe == std.u64.MAX { 1 } else { safe + 1 } } else { safe }
+    ui.Id { bits: out }
+}
+
+pub fn Scope.key(s: Scope, name: str) -> ui.Id { s.qualify(ui.key(name)) }
+
+@derive(Eq, Show, Copy)
+pub enum Space {
+    Paint
+
+    Flow
+}
+
+@derive(Eq, Show, Copy)
+pub enum Stacking {
+    Local
+
+    Sticky { top: f32, fade: f32 }
+
+    Overlay
+}
+
+@derive(Copy)
+pub struct Motion {
+    curve: Curve = .Inherit
+    presence: Pair = Pair {}
+    space: Space = .Paint
+    stacking: Stacking = .Local
+    fade_enter: bool = false
+    fade_exit: bool = false
+    enter_offset_y: f32 = 0.0
+    shared: ui.Id = ui.NO_KEY
+    snap_over: f32 = 0.0
+}
+
+pub fn Motion.resolve(
+    m: Motion, pref: ui.MotionPref, channel: Channel, phase: Phase, delta: f32,
+    fallback: Option<motion.Spring>,
+) -> Curve {
+    let pc = m.presence.curve(phase)
+    let resolved = Curve.resolve(if pc is .Inherit { m.curve } else { pc }, pref, channel, fallback)
+    if resolved is .Clamp { min: _, max: _ } { return resolved }
+    if (channel is .Geometry) && std.f32.is_finite(m.snap_over) && m.snap_over > 0.0 && delta.abs() > m.snap_over {
+        return .Snap
+    }
+    resolved
+}
+
+@derive(Eq, Show, Copy)
+pub struct StickyOptions {
+    top_y: f32 = 0.0
+    bottom_y: f32 = 0.0
+    stack_top: f32 = 0.0
+    header_height: f32 = 0.0
+    fade_distance: f32 = 0.0
+    min_remaining: f32 = 0.0
+}
+
+@derive(Eq, Show, Copy)
+pub struct StickyPose { active: bool = false, offset_y: f32 = 0.0, shadow_alpha: f32 = 0.0 }
+
+pub fn sticky_clamp(options: StickyOptions) -> StickyPose {
+    if !std.f32.is_finite(options.top_y) || !std.f32.is_finite(options.bottom_y) || !std.f32.is_finite(options.stack_top)
+        || !std.f32.is_finite(options.header_height) || !std.f32.is_finite(options.fade_distance) || !std.f32.is_finite(options.min_remaining) {
+        return StickyPose {}
+    }
+    let header_h = ui.nonneg_f32(options.header_height)
+    let min_rem = ui.nonneg_f32(options.min_remaining)
+    if !(options.top_y < options.stack_top && options.bottom_y - options.stack_top > min_rem) { return StickyPose {} }
+    let push: f32 = options.bottom_y - (options.stack_top + header_h)
+    let offset_y: f32 = if push < 0.0 && std.f32.is_finite(push) { push } else { 0.0 }
+    let shadow_alpha: f32 = if options.fade_distance > 0.0 { ui.clamp01((options.stack_top - options.top_y) / options.fade_distance) } else { 1.0 }
+    StickyPose { active: true, offset_y, shadow_alpha }
+}
+
+pub fn rate_step(current: f32, target: f32, rate_per_second: f32, dt_seconds: f32) -> f32 {
+    if !std.f32.is_finite(target) { return finite_or(current, 0.0) }
+    if !std.f32.is_finite(current) || !std.f32.is_finite(rate_per_second) || !(rate_per_second > 0.0) { return target }
+    if !(dt_seconds > 0.0) { return current }
+    if !std.f32.is_finite(dt_seconds) { return target }
+    let diff: f64 = target.to_f64() - current.to_f64()
+    let step: f64 = rate_per_second.to_f64() * dt_seconds.to_f64()
+    if !std.f64.is_finite(step) || step >= diff.abs() { return target }
+    (if diff > 0.0 { current.to_f64() + step } else { current.to_f64() - step }).to_f32()
+}
+
+@derive(Copy)
+pub enum TrackState {
+    Rest(f32)
+
+    Sprung { seg: motion.Segment, start_ns: u64, end_ns: u64 }
+
+    Linear { from: f32, to: f32, rate: f32, start_ns: u64, end_ns: u64 }
+}
+
+@derive(Copy)
+pub struct Track { priv state: TrackState = .Rest(0.0) }
+
+pub fn bounded_spring(
+    s: motion.Spring, from: f32, velocity: f32, target: f32, tolerance: f32,
+) -> (motion.Segment, f32) {
+    let safe_tol: f32 = if std.f32.is_finite(tolerance) && tolerance > 0.0 { tolerance } else { DEFAULT_TOLERANCE }
+    let seg = motion.segment(s, from, velocity, target)
+    let settle = motion.settle_after(seg, safe_tol)
+    if settle < motion.MAX_SETTLE { return (seg, settle) }
+    let base: f32 = if std.f32.is_finite(s.duration) && s.duration > 0.01 {
+        if s.duration < 0.25 { s.duration } else { 0.25 }
+    } else { 0.25 }
+    loop (dur: f32 = base, tries: u64 = 0) {
+        let bseg = motion.segment(
+            motion.Spring { duration: dur, bounce: 0.0 }, from, velocity, target,
+        )
+        let bsettle = motion.settle_after(bseg, safe_tol)
+        if bsettle < motion.MAX_SETTLE || tries >= 6 || dur <= 0.002 { break (bseg, bsettle) }
+        else { continue(dur * 0.5, tries + 1) }
+    }
+}
+
+pub fn Track.rest(x: f32) -> Track { Track { state: .Rest(finite_or(x, 0.0)) } }
+
+pub fn Track.snap(mut t: Track, x: f32) {
+    if std.f32.is_finite(x) { t.state = .Rest(x) }
+}
+
+pub fn Track.retarget(mut t: Track, target: f32, curve: Curve, now_ns: u64, tolerance: f32 = DEFAULT_TOLERANCE) {
+    if !std.f32.is_finite(target) { return }
+    let cur = t.sample(now_ns)
+    t.start_from(cur, target, curve, now_ns, tolerance)
+}
+
+pub fn Track.shift(mut t: Track, delta: f32, curve: Curve, now_ns: u64, tolerance: f32 = DEFAULT_TOLERANCE) {
+    if !std.f32.is_finite(delta) { return }
+    let cur = t.sample(now_ns)
+    let shifted = cur.x + delta
+    if !std.f32.is_finite(shifted) { return }
+    t.start_from(motion.Pose { x: shifted, v: cur.v }, t.target(), curve, now_ns, tolerance)
+}
+
+pub fn Track.start_from(
+    mut t: Track, from: motion.Pose, target: f32, curve: Curve, now_ns: u64,
+    tolerance: f32 = DEFAULT_TOLERANCE,
+) {
+    if !std.f32.is_finite(target) { return }
+    let fx = finite_or(from.x, t.target())
+    let fv = finite_or(from.v, 0.0)
+    match curve {
+        .Inherit | .Snap => t.state = .Rest(target)
+        .Clamp { min, max } => t.state = .Rest(clamp_range(target, min, max))
+        .Rate(r) => {
+            if !std.f32.is_finite(r) || !(r > 0.0) || fx == target { t.state = .Rest(target); return }
+            let span_f: f64 = ((target.to_f64() - fx.to_f64()).abs() / r.to_f64()) * NS_PER_S_F64
+            let span_ns: u64 = if !std.f64.is_finite(span_f) || span_f >= MAX_U64_F64 { std.u64.MAX }
+                else if span_f <= 0.0 { 0 } else {
+                    let whole = span_f.to_u64()
+                    if whole.to_f64() < span_f && whole < std.u64.MAX { whole + 1 } else { whole }
+                }
+            let end_ns: u64 = std.u64.saturating_add(now_ns, span_ns)
+            t.state = if span_ns == 0 || end_ns <= now_ns { .Rest(target) } else { .Linear { from: fx, to: target, rate: r, start_ns: now_ns, end_ns } }
+        }
+        .Spring(s) => {
+            let (seg, settle) = bounded_spring(s, fx, fv, target, tolerance)
+            let span_ns: u64 = if settle > 0.0 && std.f32.is_finite(settle) { (settle.to_f64() * NS_PER_S_F64).to_u64() } else { 0 }
+            let end_ns: u64 = std.u64.saturating_add(now_ns, span_ns)
+            t.state = if span_ns == 0 || end_ns <= now_ns { .Rest(seg.target) } else { .Sprung { seg, start_ns: now_ns, end_ns } }
+        }
+    }
+}
+
+fn Track.aim(mut t: Track, target: f32, token: motion.Token, pref: ui.MotionPref, now_ns: u64) {
+    let goal = finite_or(target, t.target())
+    let rising = goal > t.target()
+    let curve = Curve.resolve(.Spring(if rising { token.enter } else { token.exit }), pref, .Geometry, .None)
+    if goal == t.target() && !(curve is .Snap && t.is_active(now_ns)) { return }
+
+    let span = (goal - t.sample(now_ns).x).abs()
+    t.retarget(goal, curve, now_ns, (span * 0.001).min(0.01))
+}
+
+fn Track.rebase(mut t: Track, now_ns: u64) {
+    match t.state {
+        .Rest(_) => {}
+        .Sprung { seg, start_ns, end_ns } => {
+            if start_ns == 0 { t.state = .Sprung { seg, start_ns: now_ns, end_ns: std.u64.saturating_add(end_ns, now_ns) } }
+        }
+        .Linear { from, to, rate, start_ns, end_ns } => {
+            if start_ns == 0 { t.state = .Linear { from, to, rate, start_ns: now_ns, end_ns: std.u64.saturating_add(end_ns, now_ns) } }
+        }
+    }
+}
+
+pub fn Track.sample(t: Track, now_ns: u64) -> motion.Pose {
+    match t.state {
+        .Rest(x) => motion.Pose { x, v: 0.0 }
+        .Sprung { seg, start_ns, end_ns } => {
+            if now_ns >= end_ns { motion.Pose { x: seg.target, v: 0.0 } }
+            else if now_ns <= start_ns { motion.Pose { x: seg.x0, v: seg.v0 } }
+            else { motion.pose(seg, (now_ns - start_ns).to_f32() / NS_PER_S_F32) }
+        }
+        .Linear { from, to, rate, start_ns, end_ns } => {
+            if !std.f32.is_finite(rate) || !(rate > 0.0) { motion.Pose { x: to, v: 0.0 } }
+            else if now_ns <= start_ns { motion.Pose { x: from, v: 0.0 } }
+            else if end_ns < std.u64.MAX && now_ns >= end_ns { motion.Pose { x: to, v: 0.0 } }
+            else {
+                let elapsed_s: f64 = (now_ns - start_ns).to_f64() / NS_PER_S_F64
+                let diff: f64 = to.to_f64() - from.to_f64()
+                let step: f64 = rate.to_f64() * elapsed_s
+                let x: f32 = if !std.f64.is_finite(step) || step >= diff.abs() { to }
+                    else { finite_or((if diff > 0.0 { from.to_f64() + step } else { from.to_f64() - step }).to_f32(), to) }
+                motion.Pose { x, v: 0.0 }
+            }
+        }
+    }
+}
+
+pub fn Track.is_active(t: Track, now_ns: u64) -> bool { now_ns < t.end_ns() }
+
+pub fn Track.target(t: Track) -> f32 {
+    match t.state {
+        .Rest(x) => x
+        .Sprung { seg, start_ns: _, end_ns: _ } => seg.target
+        .Linear { from: _, to, rate: _, start_ns: _, end_ns: _ } => to
+    }
+}
+
+pub fn Track.end_ns(t: Track) -> u64 {
+    match t.state {
+        .Rest(_) => 0
+        .Sprung { seg: _, start_ns: _, end_ns } => end_ns
+        .Linear { from: _, to: _, rate: _, start_ns: _, end_ns } => end_ns
+    }
+}

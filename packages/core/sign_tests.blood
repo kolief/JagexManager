@@ -1,0 +1,472 @@
+namespace jm.core
+
+priv const TOKEN_PATH: str = "/oauth2/token"
+priv const SESSION_PATH: str = "/game-session/v1/sessions"
+priv const ACCOUNTS_PATH: str = "/game-session/v1/accounts"
+priv const NAME_PATH: str = "/v1/users/user-1/displayName"
+
+priv fn answer(method: http.Method, path: str, status: u16, body: str) -> http.StubRoute {
+    http.StubRoute.text(method, .Exact { path: path.clone() }, status, body)
+}
+
+priv fn accounts_web(status: u16, body: str) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty().with_route(answer(.Get, ACCOUNTS_PATH, status, body))
+}
+
+priv fn issued_tokens() -> str {
+    let id = make_jwt("{\"sub\":\"user-1\",\"iat\":100}")
+    "{\"access_token\":\"access\",\"id_token\":\"$id\",\"refresh_token\":\"refresh\"}"
+}
+
+priv fn missing_reply() -> http.StubReply {
+    .Ok { status: 404 }
+}
+
+priv fn online(token: (u16, str), session: str, accounts: str, name: (u16, str)) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty()
+        .with_route(answer(.Post, TOKEN_PATH, token.0, token.1))
+        .with_route(answer(.Post, SESSION_PATH, 200, session))
+        .with_route(answer(.Get, ACCOUNTS_PATH, 200, accounts))
+        .with_route(answer(.Get, NAME_PATH, name.0, name.1))
+        .with_default_reply(missing_reply())
+}
+
+priv fn usual(token: (u16, str)) -> http.ClientStubConfig {
+    online(
+        token,
+        "{\"sessionId\":\"session-1\"}",
+        "[{\"accountId\":\"c1\",\"displayName\":\"Main\",\"userHash\":\"h1\"},{\"accountId\":\"c2\",\"displayName\":\"Alt\",\"userHash\":\"h2\"}]",
+        (200, "{\"displayName\":\"Player\",\"suffix\":\"1234\"}"),
+    )
+}
+
+priv fn query_of(text: str, name: str) -> str {
+    let marks: Vec<str> = ["?$name=", "&$name="]
+    for mark in marks {
+        let full = if text.contains("?") { text.clone() } else { "?$text" }
+        let parts = std.text.split(full, mark)
+        if parts.len() > 1 {
+            return percent_decode(std.text.split(parts[1], "&")[0].replace("+", " "))
+        }
+    }
+    ""
+}
+
+priv fn code_redirect(flow: LoginFlow) -> str {
+    "$LAUNCHER_REDIRECT?code=the-code&state=${query_of(flow.start_url(), "state")}"
+}
+
+priv fn token_redirect(consent: str) -> str {
+    let id = make_jwt("{\"nonce\":\"${query_of(consent, "nonce")}\"}")
+    "http://localhost/#code=x&id_token=$id&state=${query_of(consent, "state")}"
+}
+
+priv fn reach_consent(mut flow: LoginFlow) -> str needs { http.Client } fails { AuthError, JagexError } {
+    let page = flow.continue_flow(code_redirect(flow))? ?? ""
+    token_redirect(page)
+}
+
+priv fn sign_in(move web: http.ClientStubConfig) -> LoginFlow needs { std.sys.Random } fails { AuthError, JagexError, std.sys.IoError } {
+    let flow = LoginFlow.create()?
+    provide { http.Client.Stub(move web) } {
+        let redirect = reach_consent(mut flow)?
+        assert(flow.account is .None)
+        assert(flow.continue_flow(redirect)? is .None)
+    }
+    flow
+}
+
+priv fn sent_text(body: http.ClientBody) -> str {
+    match body {
+        .Text { data } => data.clone()
+        .Json { data } => data.clone()
+        .Bytes { data } => read_lossy(data)
+        .Empty => ""
+    }
+}
+
+priv fn code_error(url: str) -> str {
+    match try auth_read_code(url, "st") {
+        .Ok(_) => ""
+        .Err(e) => e.message
+    }
+}
+
+priv fn token_error(url: str) -> str {
+    match try auth_read_id_token(url, "st", "n") {
+        .Ok(_) => ""
+        .Err(e) => e.message
+    }
+}
+
+test "login url asks for the launcher code" {
+    let url = auth_login_url("st", "ch")
+    assert(url.starts_with("https://account.jagex.com/oauth2/auth?"))
+    assert(query_of(url, "response_type") == "code")
+    assert(query_of(url, "client_id") == LAUNCHER_CLIENT_ID)
+    assert(query_of(url, "redirect_uri") == LAUNCHER_REDIRECT)
+    assert(query_of(url, "code_challenge") == "ch")
+    assert(query_of(url, "code_challenge_method") == "S256")
+    assert(query_of(url, "state") == "st")
+    assert(query_of(url, "scope") == "openid offline gamesso.token.create user.profile.read")
+}
+
+test "consent url carries the id token and nonce" {
+    let url = auth_consent_url("a.b.c", "n", "st")
+    assert(query_of(url, "id_token_hint") == "a.b.c")
+    assert(query_of(url, "nonce") == "n")
+    assert(query_of(url, "state") == "st")
+    assert(query_of(url, "response_type") == "id_token code")
+    assert(query_of(url, "client_id") == CONSENT_CLIENT_ID)
+    assert(query_of(url, "redirect_uri") == "http://localhost")
+}
+
+test "reads the code from either redirect" {
+    for url in [
+        "https://secure.runescape.com/m=weblogin/launcher-redirect?code=abc&state=st",
+        "jagex:code=abc,state=st,intent=social_auth",
+    ] {
+        assert(auth_is_code_redirect(url))
+        assert(auth_read_code(url, "st")? == "abc")
+    }
+}
+
+test "other pages are not redirects" {
+    for url in [
+        "https://account.jagex.com/oauth2/auth?code=abc",
+        "https://secure.runescape.com.evil.example/m=weblogin/launcher-redirect?code=abc",
+        "https://secure.runescape.com/m=weblogin/other?code=abc",
+        "http://secure.runescape.com/m=weblogin/launcher-redirect?code=abc",
+        "about:blank",
+    ] {
+        assert(!auth_is_code_redirect(url))
+    }
+    for url in [
+        "http://localhost:8080/#id_token=x",
+        "https://localhost/#id_token=x",
+        "http://localhost.example/#id_token=x",
+        "http://localhost/callback#id_token=x",
+    ] {
+        assert(!auth_is_token_redirect(url))
+    }
+}
+
+test "code redirects are checked and errors never echo their wording" {
+    assert(!code_error("$LAUNCHER_REDIRECT?code=abc&state=other").is_empty())
+    assert(!code_error("$LAUNCHER_REDIRECT?state=st").is_empty())
+    assert(code_error("$LAUNCHER_REDIRECT?error=access_denied&state=st").contains("access_denied"))
+    for url in [
+        "jagex:error=Your%20account%20is%20locked.%20Call%20555-0100,state=st",
+        "jagex:error=access_denied,state=other",
+    ] {
+        let text = code_error(url)
+        assert(!text.is_empty() && !text.contains("locked") && !text.contains("access_denied"))
+    }
+}
+
+test "id token is read only from the fragment with its state and nonce" {
+    let good = make_jwt("{\"nonce\":\"n\"}")
+    let url = "http://localhost/#code=x&id_token=$good&state=st"
+    assert(auth_is_token_redirect(url))
+    assert(auth_read_id_token(url, "st", "n")? == good)
+    assert(!token_error("http://localhost/?id_token=$good&state=st").is_empty())
+    assert(token_error("http://localhost/?error=consent_required&state=st").contains("consent_required"))
+    assert(!token_error("http://localhost/#id_token=$good&state=other").is_empty())
+    let wrong = make_jwt("{\"nonce\":\"other\"}")
+    let text = token_error("http://localhost/#id_token=$wrong&state=st")
+    assert(!text.is_empty() && !text.contains(wrong))
+    for token in ["not-a-token", "a.!!!.c", "a.bm90IGpzb24.c", "a.WzFd.c", "a.bnVsbA.c"] {
+        assert(!token_error("http://localhost/#id_token=$token&state=st").is_empty())
+    }
+}
+
+test "pkce and secrets are fresh and url safe" {
+    assert(Pkce.from("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").challenge == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+    provide { std.sys.Host } {
+        let pkce = Pkce.create()?
+        assert(pkce.verifier.len() >= 43 && pkce.verifier.len() <= 128)
+        assert(Pkce.from(pkce.verifier).challenge == pkce.challenge)
+        assert(pkce.verifier != Pkce.create()?.verifier)
+        let secret = secret_create(64)?
+        for c in secret.chars() {
+            assert(is_unreserved(c.to_u8()) && c != '.' && c != '~')
+        }
+        assert(secret != secret_create(64)?)
+    }
+}
+
+test "signs in through both steps" {
+    provide { std.sys.Host } {
+        let flow = sign_in(usual((200, issued_tokens())))?
+        let .Some(account) = flow.account else {
+            assert(false)
+            return
+        }
+        assert(account.id == "user-1")
+        assert(account.name == "Player#1234")
+        assert(account.session_id == "session-1")
+        assert(account.characters == [plain("c1", "Main"), plain("c2", "Alt")])
+        let .Some(held) = account.credentials else {
+            assert(false)
+            return
+        }
+        assert(held.refresh_token == "refresh")
+        assert(held.subject()? == .Some("user-1"))
+    }
+}
+
+test "without an issue time or refresh token there is nothing for the launcher" {
+    provide { std.sys.Host } {
+        let undated = make_jwt("{\"sub\":\"user-1\"}")
+        let dated = make_jwt("{\"sub\":\"user-1\",\"iat\":100}")
+        for body in [
+            "{\"access_token\":\"access\",\"id_token\":\"$undated\",\"refresh_token\":\"refresh\"}",
+            "{\"access_token\":\"access\",\"id_token\":\"$dated\"}",
+        ] {
+            let flow = sign_in(usual((200, body.clone())))?
+            let .Some(account) = flow.account else {
+                assert(false)
+                return
+            }
+            assert(account.credentials is .None)
+        }
+    }
+}
+
+test "exchanges the code with its verifier and gives each step its own state" {
+    provide { std.sys.Host } {
+        let flow = LoginFlow.create()?
+        let web = usual((200, issued_tokens()))
+        provide { http.Client.Stub(move web) } {
+            let start = flow.start_url()
+            let consent = flow.continue_flow(code_redirect(flow))? ?? ""
+            assert(query_of(start, "state") != query_of(consent, "state"))
+            let form = sent_text(http.ClientStubCtrl.requests()[0].body)
+            assert(query_of(form, "grant_type") == "authorization_code")
+            assert(query_of(form, "code") == "the-code")
+            assert(query_of(form, "client_id") == LAUNCHER_CLIENT_ID)
+            assert(query_of(form, "redirect_uri") == LAUNCHER_REDIRECT)
+            assert(Pkce.from(query_of(form, "code_verifier")).challenge == query_of(start, "code_challenge"))
+        }
+    }
+}
+
+test "intercepts only the redirect of the current step" {
+    provide { std.sys.Host } {
+        let flow = LoginFlow.create()?
+        let web = usual((200, issued_tokens()))
+        provide { http.Client.Stub(move web) } {
+            let code = code_redirect(flow)
+            assert(flow.intercepts(code))
+            assert(!flow.intercepts("http://localhost/#id_token=x"))
+            assert(!flow.intercepts(flow.start_url()))
+            let redirect = reach_consent(mut flow)?
+            assert(flow.intercepts(redirect))
+            assert(!flow.intercepts(code))
+            let _ = flow.continue_flow(redirect)?
+            assert(!flow.intercepts(redirect))
+        }
+    }
+}
+
+test "an abandoned sign-in yields no account" {
+    provide { std.sys.Host } {
+        let flow = LoginFlow.create()?
+        let web = usual((200, issued_tokens()))
+        provide { http.Client.Stub(move web) } {
+            let redirect = reach_consent(mut flow)?
+            let step = flow.advance(redirect)?
+            assert(step is .Signed { .. })
+            assert(flow.account is .None)
+        }
+    }
+}
+
+test "names the account after its first named character" {
+    provide { std.sys.Host } {
+        let session = "{\"sessionId\":\"session-1\"}"
+        let flow = sign_in(online((200, issued_tokens()), session, "[{\"accountId\":\"c0\"},{\"accountId\":\"c1\",\"displayName\":\"Main\"}]", (500, "")))?
+        let .Some(named) = flow.account else {
+            assert(false)
+            return
+        }
+        assert(named.name == "Main")
+        let empty = sign_in(online((200, issued_tokens()), session, "[]", (404, "")))?
+        let .Some(bare) = empty.account else {
+            assert(false)
+            return
+        }
+        assert(bare.characters.is_empty())
+        assert(bare.name == "Jagex account")
+    }
+}
+
+test "sign-in fails when a step is refused or incomplete" {
+    provide { std.sys.Host } {
+        let flow = LoginFlow.create()?
+        let refused = usual((400, "{\"error\":\"invalid_grant\",\"secret\":\"leak\"}"))
+        provide { http.Client.Stub(move refused) } {
+            try {
+                let _ = reach_consent(mut flow)?
+                assert(false)
+            } catch {
+                JagexError { message, status } => {
+                    assert(status == 400)
+                    assert(!message.contains("leak"))
+                }
+                AuthError { .. } => assert(false)
+            }
+        }
+        let nameless = make_jwt("{}")
+        let unnamed = usual((200, "{\"access_token\":\"access\",\"id_token\":\"$nameless\"}"))
+        provide { http.Client.Stub(move unnamed) } {
+            try {
+                let _ = reach_consent(mut flow)?
+                assert(false)
+            } catch {
+                AuthError { .. } => assert(!flow.intercepts("http://localhost/#id_token=x"))
+                JagexError { .. } => assert(false)
+            }
+        }
+        let web = online((200, issued_tokens()), "{}", "[]", (404, ""))
+        provide { http.Client.Stub(move web) } {
+            try {
+                let redirect = reach_consent(mut flow)?
+                let _ = flow.continue_flow(redirect)?
+                assert(false)
+            } catch {
+                AuthError { .. } => assert(flow.account is .None)
+                JagexError { .. } => assert(false)
+            }
+        }
+    }
+}
+
+test "lists characters with the session as bearer and asks for membership" {
+    let web = accounts_web(200, "[{\"accountId\":\"c1\",\"displayName\":\"Main\",\"membership\":[{\"gameGroup\":\"RUNESCAPE\",\"activeSubscription\":true,\"expirationDate\":\"2026-12-02T02:37:37.408\"}]}]")
+    provide { http.Client.Stub(move web) } {
+        let characters = jagex_list_characters("session-1")?
+        assert(characters.len() == 1 && characters[0].name == "Main")
+        assert(characters[0].membership == .Some(Membership { ends_unix: .Some(1796179057), renews: true, ends_ticks: 4_080_000 }))
+        let sent = http.ClientStubCtrl.requests()
+        assert(sent[0].headers.get("Authorization") == .Some("Bearer session-1"))
+        assert(sent[0].url.ends_with("?fetchMembership=true"))
+    }
+}
+
+test "keeps unnamed characters and skips unusable or repeated entries" {
+    let found = parse_characters_json("[{\"accountId\":\"c1\"},null,{\"displayName\":\"No id\"},{\"accountId\":\"\"},{\"accountId\":\"c1\",\"displayName\":\"Twice\"}]")?
+    assert(found == [plain("c1", "")])
+}
+
+test "reads membership shapes" {
+    let cases: Vec<(str, bool, str)> = [
+        ("[]", true, ""),
+        ("[{\"gameGroup\":\"RUNESCAPE\",\"activeSubscription\":false,\"expirationDate\":1795004965.5}]", true, "2026-11-18T12:29:25.5+00:00"),
+        ("[{\"gameGroup\":\"RUNESCAPE\",\"expirationDate\":\"2026-01-01T00:00:00\"},{\"gameGroup\":\"RUNESCAPE\",\"expirationDate\":\"2026-03-01T00:00:00\"}]", true, "2026-03-01T00:00:00+00:00"),
+        ("[{\"gameGroup\":\"OTHER\",\"expirationDate\":\"2026-03-01T00:00:00\"}]", true, ""),
+        ("[{\"gameGroup\":\"RUNESCAPE\",\"expirationDate\":\"soon\"}]", false, ""),
+        ("[{\"gameGroup\":\"RUNESCAPE\"}]", false, ""),
+        ("\"none\"", false, ""),
+        ("null", false, ""),
+    ]
+    for (shape, known, ends) in cases {
+        let found = parse_characters_json("[{\"accountId\":\"c1\",\"membership\":$shape}]")?
+        assert(found.len() == 1)
+        let shown: str = ""
+        if found[0].membership is .Some(m) {
+            assert(known)
+            if m.ends_unix is .Some(when) {
+                shown = format_moment(when, m.ends_ticks)
+            }
+        } else {
+            assert(!known)
+        }
+        assert(shown == ends)
+    }
+    assert(parse_characters_json("[{\"accountId\":\"c1\"}]")?[0].membership is .None)
+}
+
+test "only auth failures count as rejected" {
+    let cases: Vec<(u16, bool)> = [(401, true), (403, true), (500, false), (429, false)]
+    for (status, rejected) in cases {
+        let web = accounts_web(status, "")
+        provide { http.Client.Stub(move web) } {
+            let .Err(e) = try jagex_list_characters("session-1") else {
+                assert(false)
+                return
+            }
+            assert(e.rejected() == rejected)
+            assert(!e.message.contains("session-1"))
+        }
+    }
+}
+
+test "an unreadable response is reported and not a rejection" {
+    for body in ["<html>maintenance</html>", "{\"unexpected\":\"shape\"}"] {
+        let web = accounts_web(200, body)
+        provide { http.Client.Stub(move web) } {
+            let .Err(e) = try jagex_list_characters("session-1") else {
+                assert(false)
+                return
+            }
+            assert(!e.rejected())
+        }
+    }
+}
+
+test "a slow answer says Jagex took too long" {
+    let web = http.ClientStubConfig.empty().with_route(http.StubRoute.err(.Get, .Any, .Timeout { phase: .Total }))
+    provide { http.Client.Stub(move web) } {
+        let .Err(e) = try jagex_list_characters("session-1") else {
+            assert(false)
+            return
+        }
+        assert(e.message == "Jagex took too long to answer. Please try again.")
+        assert(jagex_find_name("user-1", "access") is .None)
+    }
+}
+
+test "opens a session from the id token" {
+    let web = http.ClientStubConfig.empty().with_route(answer(.Post, SESSION_PATH, 200, "{\"sessionId\":\"session-1\"}"))
+    provide { http.Client.Stub(move web) } {
+        assert(jagex_open_session("id-token")? == "session-1")
+        assert(sent_text(http.ClientStubCtrl.requests()[0].body) == "{\"idToken\":\"id-token\"}")
+    }
+}
+
+test "an exchange needs both tokens" {
+    let refused: u64 = 0
+    for body in ["{\"access_token\":\"access\"}", "{\"access_token\":\"\",\"id_token\":\"id\"}"] {
+        let web = http.ClientStubConfig.empty().with_route(answer(.Post, TOKEN_PATH, 200, body))
+        provide { http.Client.Stub(move web) } {
+            let incomplete: bool = try {
+                let _ = jagex_exchange("code", "verifier")?
+                false
+            } catch {
+                AuthError { .. } => true
+                JagexError { .. } => false
+            }
+            if incomplete {
+                refused += 1
+            }
+        }
+    }
+    assert(refused == 2)
+}
+
+test "an account name is optional and carries its suffix" {
+    let cases: Vec<(u16, str, str)> = [
+        (404, "", ""),
+        (200, "{\"displayName\":\"Player\",\"suffix\":\"1234\"}", "Player#1234"),
+        (200, "{\"displayName\":\"Player\"}", "Player"),
+        (200, "{\"suffix\":\"1234\"}", ""),
+    ]
+    for (status, body, name) in cases {
+        let web = http.ClientStubConfig.empty().with_route(answer(.Get, NAME_PATH, status, body))
+        provide { http.Client.Stub(move web) } {
+            assert((jagex_find_name("user-1", "access") ?? "") == name)
+            assert(http.ClientStubCtrl.requests()[0].headers.get("Authorization") == .Some("Bearer access"))
+        }
+    }
+}

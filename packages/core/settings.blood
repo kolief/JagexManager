@@ -1,0 +1,549 @@
+namespace jm.core
+
+priv fn cfg_join_win(base: str, child: str) -> str {
+    if base.is_empty() {
+        return child.clone()
+    }
+    let last: u8 = base.byte(base.len() - 1)
+    if last == '\\' || last == '/' {
+        "$base$child"
+    } else {
+        "$base\\$child"
+    }
+}
+
+pub fn known_programs(local_app_data: str, program_files_x86: str) -> Vec<Program> {
+    let games: str = cfg_join_win(program_files_x86, "Jagex Launcher\\Games")
+    [
+        Program {
+            name: "RuneLite"
+            path: cfg_join_win(local_app_data, "RuneLite\\RuneLite.exe")
+            arguments: ""
+        },
+        Program {
+            name: "Old School RuneScape"
+            path: cfg_join_win(games, "Old School RuneScape\\Client\\osclient.exe")
+            arguments: ""
+        },
+        Program {
+            name: "RuneScape 3"
+            path: cfg_join_win(games, "RuneScape\\RuneScape.exe")
+            arguments: "--configURI https://www.runescape.com/k=5/l=0/jav_config.ws"
+        },
+    ]
+}
+
+pub fn Settings.defaults() -> Settings {
+    Settings {
+        default_client: "RuneLite"
+        custom: []
+        options: Map.new()
+        theme: .RuneLite
+        use_game_font: true
+        check_updates: true
+        use_tray: false
+        warn_membership: true
+        sort: .Jagex
+        gap: 5
+        keep_placement: true
+        use_hotkeys: false
+        show_levels: true
+    }
+}
+
+priv fn theme_to_str(t: Theme) -> str {
+    match t {
+        .RuneLite => "RuneLite"
+        .System => "System"
+        .Light => "Light"
+        .Dark => "Dark"
+    }
+}
+
+priv fn parse_theme(s: str) -> Option<Theme> {
+    if s == "RuneLite" {
+        .Some(.RuneLite)
+    } else if s == "System" {
+        .Some(.System)
+    } else if s == "Light" {
+        .Some(.Light)
+    } else if s == "Dark" {
+        .Some(.Dark)
+    } else {
+        .None
+    }
+}
+
+priv fn sort_to_str(s: Sort) -> str {
+    match s {
+        .Jagex => "Jagex"
+        .Played => "Played"
+    }
+}
+
+priv fn parse_sort(s: str) -> Option<Sort> {
+    if s == "Jagex" {
+        .Some(.Jagex)
+    } else if s == "Played" {
+        .Some(.Played)
+    } else {
+        .None
+    }
+}
+
+pub fn settings_gaps() -> Vec<i32> {
+    [0, 3, 5, 10, 20]
+}
+
+pub fn push_settings_json(mut out: std.bytes.Bytes, s: Settings) {
+    out.push_str("{\"Default\":")
+    push_text(mut out, s.default_client)
+    out.push_str(",\"Custom\":[")
+    let i: u64 = 0
+    while i < s.custom.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"Name\":")
+        push_text(mut out, s.custom[i].name)
+        out.push_str(",\"Path\":")
+        push_text(mut out, s.custom[i].path)
+        out.push_byte('}')
+        i += 1
+    }
+    out.push_str("],\"Options\":{")
+    let keys: [str] = s.options.keys_view()
+    let k: u64 = 0
+    while k < keys.len() {
+        if k > 0 {
+            out.push_byte(',')
+        }
+        let key: str = keys[k].clone()
+        push_text(mut out, key)
+        out.push_byte(':')
+        if s.options.lookup(key) is .Some(val) {
+            push_text(mut out, val)
+        } else {
+            out.push_str("\"\"")
+        }
+        k += 1
+    }
+    out.push_str("},\"Theme\":")
+    push_text(mut out, theme_to_str(s.theme))
+    out.push_str(",\"UseGameFont\":")
+    push_flag(mut out, s.use_game_font)
+    out.push_str(",\"CheckUpdates\":")
+    push_flag(mut out, s.check_updates)
+    out.push_str(",\"UseTray\":")
+    push_flag(mut out, s.use_tray)
+    out.push_str(",\"WarnMembership\":")
+    push_flag(mut out, s.warn_membership)
+    out.push_str(",\"Sort\":")
+    push_text(mut out, sort_to_str(s.sort))
+    out.push_str(",\"Gap\":")
+    out.push_i64(s.gap.to_i64())
+    out.push_str(",\"KeepPlacement\":")
+    push_flag(mut out, s.keep_placement)
+    out.push_str(",\"UseHotkeys\":")
+    push_flag(mut out, s.use_hotkeys)
+    out.push_str(",\"ShowLevels\":")
+    push_flag(mut out, s.show_levels)
+    out.push_byte('}')
+}
+
+pub fn Settings.to_json(s: Settings) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_settings_json(mut out, s)
+    let compact: str = out.to_str() catch { std.Malformed { .. } => "{}" }
+    pretty_json(compact)
+}
+
+priv fn cfg_file_stem(path: str) -> str {
+    let n: u64 = path.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = path.byte(i)
+        if b == '\\' || b == '/' || b == ':' {
+            start = i + 1
+        }
+        i += 1
+    }
+    let name: str = path[start..n].clone()
+    let last_dot: Option<u64> = .None
+    let j: u64 = 0
+    while j < name.len() {
+        if name.byte(j) == '.' {
+            last_dot = .Some(j)
+        }
+        j += 1
+    }
+    match last_dot {
+        .Some(dot) => name[0..dot].clone()
+        .None => name
+    }
+}
+
+priv fn name_is_taken(s: Settings, known: Vec<Program>, candidate: str) -> bool {
+    let i: u64 = 0
+    while i < known.len() {
+        if same_text(known[i].name, candidate) {
+            return true
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < s.custom.len() {
+        if same_text(s.custom[j].name, candidate) {
+            return true
+        }
+        j += 1
+    }
+    false
+}
+
+priv fn free_name(s: Settings, known: Vec<Program>, wanted: str) -> str {
+    let trimmed: str = trim_text(wanted)
+    let base: str = if trimmed.is_empty() { "Client" } else { trimmed }
+    if !name_is_taken(s, known, base) {
+        return base
+    }
+    let num: u64 = 2
+    loop {
+        let candidate: str = "$base $num"
+        if !name_is_taken(s, known, candidate) {
+            return candidate
+        }
+        num += 1
+    }
+}
+
+pub fn Settings.add_client(mut s: Settings, raw_path: str, known: Vec<Program>) -> str {
+    let path: str = trim_text(raw_path).replace("/", "\\")
+    let i: u64 = 0
+    while i < known.len() {
+        if same_text(known[i].path, path) {
+            return known[i].name.clone()
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < s.custom.len() {
+        if same_text(s.custom[j].path, path) {
+            return s.custom[j].name.clone()
+        }
+        j += 1
+    }
+    let name: str = free_name(s, known, cfg_file_stem(path))
+    s.custom.push(Program { name: name.clone(), path: path, arguments: "" })
+    name
+}
+
+pub fn Settings.remove_client(mut s: Settings, name: str) {
+    let found: bool = false
+    let next_custom: Vec<Program> = []
+    let i: u64 = 0
+    while i < s.custom.len() {
+        if s.custom[i].name == name {
+            found = true
+        } else {
+            next_custom.push(s.custom[i].clone())
+        }
+        i += 1
+    }
+    if !found {
+        return
+    }
+    s.custom = next_custom
+    let _ = s.options.shift_remove(name)
+    if s.default_client == name {
+        s.default_client = "RuneLite"
+    }
+}
+
+priv fn launch_program(p: Program, opts: Option<str>) -> Program {
+    let combined: str = match opts {
+        .Some(o) => {
+            if p.arguments.is_empty() {
+                trim_text(o)
+            } else {
+                let joined: str = "${p.arguments} $o"
+                trim_text(joined)
+            }
+        }
+        .None => trim_text(p.arguments)
+    }
+    Program { name: p.name.clone(), path: p.path.clone(), arguments: combined }
+}
+
+pub fn Settings.find_program(s: Settings, known: Vec<Program>, name: Option<str>, own_options: Option<str>) -> Program {
+    let offered: Vec<Program> = []
+    let i: u64 = 0
+    while i < known.len() {
+        offered.push(known[i].clone())
+        i += 1
+    }
+    let j: u64 = 0
+    while j < s.custom.len() {
+        offered.push(s.custom[j].clone())
+        j += 1
+    }
+
+    let chosen: Option<Program> = .None
+    if name is .Some(want) {
+        let k: u64 = 0
+        while k < offered.len() {
+            if offered[k].name == want {
+                chosen = .Some(offered[k].clone())
+                break
+            }
+            k += 1
+        }
+    }
+    if chosen is .None {
+        let k: u64 = 0
+        while k < offered.len() {
+            if offered[k].name == s.default_client {
+                chosen = .Some(offered[k].clone())
+                break
+            }
+            k += 1
+        }
+    }
+    let program: Program = match chosen {
+        .Some(p) => p
+        .None => if offered.len() > 0 {
+            offered[0].clone()
+        } else {
+            Program { name: "RuneLite", path: "", arguments: "" }
+        }
+    }
+    let effective_opts: Option<str> = match own_options {
+        .Some(o) => .Some(o.clone())
+        .None => s.options.lookup(program.name)
+    }
+    launch_program(program, effective_opts)
+}
+
+pub fn Settings.set_options(mut s: Settings, name: str, raw_opts: str) {
+    let trimmed: str = trim_text(raw_opts)
+    if trimmed.is_empty() {
+        let _ = s.options.shift_remove(name)
+    } else {
+        s.options.insert(name.clone(), move trimmed)
+    }
+}
+
+priv fn read_custom(root: std.json.Cursor, known: Vec<Program>) -> Vec<Program> fails { std.json.Bad } {
+    let custom: Vec<Program> = []
+    let .Some(entries) = json_field(root, "Custom") else { return custom }
+    if !json_array(entries) {
+        return custom
+    }
+    let taken: Set<str> = Set.new()
+    for p in known {
+        taken.insert(fold_text(p.name))
+    }
+    while entries.next_elem()? is .Some(entry) {
+        let .Some(raw_name) = field_text(entry, "Name") else { continue }
+        let .Some(path) = field_text(entry, "Path") else { continue }
+        let name: str = trim_text(raw_name)
+        let key: str = fold_text(name)
+        if name.is_empty() || is_blank(path) || taken.contains(key) {
+            continue
+        }
+        taken.insert(move key)
+        custom.push(Program { name: name, path: path, arguments: "" })
+    }
+    custom
+}
+
+priv fn read_options(root: std.json.Cursor) -> Map<str, str> fails { std.json.Bad } {
+    let options: Map<str, str> = Map.new()
+    let .Some(entries) = json_field(root, "Options") else { return options }
+    if !json_object(entries) {
+        return options
+    }
+    while entries.next_field()? is .Some(f) {
+        if json_text(f.value) is .Some(text) {
+            options.insert(f.key_str()?, text)
+        }
+    }
+    options
+}
+
+priv fn field_flag(root: std.json.Cursor, name: str, fallback: bool) -> bool {
+    let .Some(value) = json_field(root, name) else { return fallback }
+    json_flag(value) ?? fallback
+}
+
+priv fn is_legacy(root: std.json.Cursor) -> bool {
+    json_field(root, "Default") is .None
+        && json_field(root, "Custom") is .None
+        && json_field(root, "Options") is .None
+}
+
+priv fn read_settings(root: std.json.Cursor, known: Vec<Program>) -> Settings fails { std.json.Bad } {
+    let s: Settings = Settings.defaults()
+    if field_text(root, "Default") is .Some(name) {
+        s.default_client = name
+    }
+    s.custom = read_custom(root, known)?
+    s.options = read_options(root)?
+    if parse_theme(field_text(root, "Theme") ?? "") is .Some(theme) {
+        s.theme = theme
+    }
+    s.use_game_font = field_flag(root, "UseGameFont", s.use_game_font)
+    s.check_updates = field_flag(root, "CheckUpdates", s.check_updates)
+    s.use_tray = field_flag(root, "UseTray", s.use_tray)
+    s.warn_membership = field_flag(root, "WarnMembership", s.warn_membership)
+    if parse_sort(field_text(root, "Sort") ?? "") is .Some(sort) {
+        s.sort = sort
+    }
+    if field_int(root, "Gap") is .Some(gap) {
+        if settings_gaps().contains(gap) {
+            s.gap = gap
+        }
+    }
+    s.keep_placement = field_flag(root, "KeepPlacement", s.keep_placement)
+    s.use_hotkeys = field_flag(root, "UseHotkeys", s.use_hotkeys)
+    s.show_levels = field_flag(root, "ShowLevels", s.show_levels)
+
+    if is_legacy(root) {
+        let path: str = field_text(root, "ClientPath") ?? ""
+        let args: str = field_text(root, "Arguments") ?? ""
+        if is_blank(path) {
+            s.set_options("RuneLite", args)
+        } else {
+            let name: str = s.add_client(path, known)
+            s.default_client = name.clone()
+            s.set_options(name, args)
+        }
+    }
+
+    s.default_client = s.find_program(known, .Some(s.default_client.clone()), .None).name
+    let kept: Map<str, str> = Map.new()
+    let names: Vec<str> = s.names(known)
+    s.options.for_each { name, text =>
+        if names.contains(name) && !is_blank(text) {
+            kept.insert(name.clone(), trim_text(text))
+        }
+    }
+    s.options = kept
+    s
+}
+
+pub fn Settings.from_json(json: str, known: Vec<Program>) -> Settings {
+    if !json_whole(json) {
+        return Settings.defaults()
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(json)
+    if !json_object(root) {
+        return Settings.defaults()
+    }
+    read_settings(root, known) catch { std.json.Bad { .. } => Settings.defaults() }
+}
+
+pub fn Settings.names(s: Settings, known: Vec<Program>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in known {
+        out.push(p.name.clone())
+    }
+    for p in s.custom {
+        out.push(p.name.clone())
+    }
+    out
+}
+
+pub fn Settings.programs(s: Settings, known: Vec<Program>) -> Vec<Program> {
+    let out: Vec<Program> = []
+    for p in known {
+        out.push(launch_program(p, s.options.lookup(p.name)))
+    }
+    for p in s.custom {
+        out.push(launch_program(p, s.options.lookup(p.name)))
+    }
+    out
+}
+
+pub fn Settings.installed(s: Settings, known: Vec<Program>) -> Vec<Program> needs { std.sys.Fs } {
+    let out: Vec<Program> = []
+    for p in s.programs(known) {
+        if p.installed() {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+pub fn Settings.removable(s: Settings, name: str) -> bool {
+    for p in s.custom {
+        if p.name == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Settings.switch_client(mut s: Settings, name: str, typed: str) {
+    let current: str = s.default_client.clone()
+    s.set_options(current, typed)
+    s.default_client = name.clone()
+}
+
+pub fn Settings.same(a: Settings, b: Settings) -> bool {
+    if a.options.len() != b.options.len() {
+        return false
+    }
+    let same: bool = true
+    a.options.for_each { name, text =>
+        if b.options.lookup(name) != .Some(text.clone()) {
+            same = false
+        }
+    }
+    let left: Settings = a.clone()
+    left.options = b.options.clone()
+    same && left == b
+}
+
+priv fn is_full_path(path: str) -> bool {
+    if path.len() < 2 {
+        return false
+    }
+    let first: u8 = path.byte(0)
+    let second: u8 = path.byte(1)
+    if first == '\\' || first == '/' {
+        return second == '\\' || second == '/' || second == '?'
+    }
+    let letter: bool = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')
+    letter && second == ':' && path.len() > 2 && (path.byte(2) == '\\' || path.byte(2) == '/')
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let stat = try std.sys.Fs.stat(path)
+    match stat {
+        .Ok(found) => !(found.kind is .Dir)
+        .Err(_) => false
+    }
+}
+
+pub fn Program.installed(p: Program) -> bool needs { std.sys.Fs } {
+    is_full_path(p.path) && is_file(p.path)
+}
+
+pub fn Program.status(p: Program) -> str needs { std.sys.Fs } {
+    if p.installed() { p.path.clone() } else { "Not found: ${p.path}" }
+}
+
+pub fn Settings.load(path: str, known: Vec<Program>) -> Settings needs { std.sys.Fs } {
+    if !is_file(path) {
+        return Settings.defaults()
+    }
+    let data: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return Settings.defaults() }
+    Settings.from_json(read_lossy(data), known)
+}
+
+pub fn Settings.save(s: Settings, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let json: str = Settings.to_json(s)
+    disk_replace(path, std.bytes.of_str(json))?
+}

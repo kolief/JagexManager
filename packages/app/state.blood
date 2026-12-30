@@ -1,0 +1,416 @@
+namespace jm.app
+
+pub const FONT_MISSING: str = "The RuneScape font could not be copied from RuneLite, so the default font is used."
+
+priv const FRESH: i64 = 300
+priv const YEAR: i64 = 31622400
+
+pub bundle Host = { Shim, jm.win32.Win32Sys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random }
+
+pub enum Then {
+    Loaded
+    Freshened
+    Woken
+    Report(str)
+    Play { seat: jm.core.Seat, program: jm.core.Program, tray: bool }
+    Batch { batch: jm.core.Batch, place: str, tray: bool }
+}
+
+pub struct Wait {
+    pub id: u64
+    pub left: u64
+    pub reached: bool
+    pub then: Then
+}
+
+pub struct Parked {
+    pub id: u64
+    pub batch: jm.core.Batch
+    pub place: str
+    pub tray: bool
+}
+
+pub struct Finding {
+    pub id: u64
+    pub names: Vec<str>
+    pub at: u64
+    pub rest: bool
+}
+
+pub struct Errand {
+    pub account: Option<(str, str)>
+    pub launcher: jm.win32.Launcher
+    pub replace: bool
+    pub open: bool
+}
+
+pub struct SignIn {
+    pub id: u64
+    pub window: jm.win32.Login
+    pub flow: jm.core.LoginFlow
+    pub working: bool
+}
+
+pub struct Shown {
+    pub status: str = ""
+    pub removable: bool = false
+    pub launcher: bool = false
+    pub autostart: bool = false
+}
+
+pub struct Paths {
+    pub data: str
+    pub settings: str
+    pub vault: str
+    pub font: str
+    pub repository: str
+    pub profiles: str
+    pub program: str
+}
+
+pub struct App {
+    pub roster: jm.core.Roster
+    pub settings: jm.core.Settings
+    pub known: Vec<jm.core.Program>
+    pub local: jm.core.Local
+    pub paths: Paths
+    pub clients: Vec<(str, jm.win32.Client)> = []
+    pub hwnd: u64 = 0
+    pub inbox: Option<jm.win32.Inbox> = .None
+    pub tray: bool = false
+    pub balloon: Option<Msg> = .None
+
+    pub accent: Accent = BLUE
+    pub dark: bool = false
+    pub contrast: bool = false
+    pub game: bool = false
+    pub game_offered: bool = false
+    pub faces_stale: bool = false
+    pub look: Look
+    pub page: Page
+    pub stale: bool = true
+
+    pub search: ui.TextField = ui.TextField {}
+    pub options: ui.TextField = ui.TextField {}
+    pub shown: Shown = Shown {}
+    pub release: Option<jm.core.Release> = .None
+    pub suggested: Option<Msg> = .None
+
+    pub offer: Option<Offer> = .None
+    pub popup: Option<Popup> = .None
+    pub hinted: ui.Id = ui.Id.none()
+    pub hint: str = ""
+    pub hint_due: bool = false
+    pub tip: Option<Tip> = .None
+    pub prompt: Option<Prompt> = .None
+
+    pub dragged: Option<str> = .None
+    pub moved: bool = false
+    pub cards: Vec<(str, ui.Rect)> = []
+    pub slide_from: Option<f32> = .None
+    pub slide_by: Option<f32> = .None
+    pub seek: Option<ui.Id> = .None
+
+    pub jobs: Vec<Job> = []
+    pub waits: Vec<Wait> = []
+    pub parked: Vec<Parked> = []
+    pub finding: Option<Finding> = .None
+    pub errand: Option<Errand> = .None
+    pub sign_in: Option<SignIn> = .None
+    pub busy_launcher: bool = false
+    pub refreshing: bool = false
+    pub refreshed: i64 = 0
+    pub fresh: bool = false
+    pub woken: bool = false
+    pub opened: bool = false
+    pub started: bool = false
+    pub away: u64 = 0
+    pub waiting: Option<jm.core.Command> = .None
+    pub jumps: str = ""
+    pub last_id: u64 = 0
+    pub closed: bool = false
+    pub hidden: bool = false
+    pub rising: bool = false
+    pub iconic: bool = false
+    pub replies: Vec<Reply> = []
+    pub notices: Vec<jm.win32.Notice> = []
+    pub heard: Vec<jm.core.Command> = []
+}
+
+pub fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn read_local() -> jm.core.Local needs { std.sys.Clock, jm.win32.Win32Sys } {
+    let at = now()
+    let zone = jm.core.Zone.load(at - YEAR, at + YEAR) catch {
+        std.sys.IoError { .. } => jm.core.Zone.fixed(jm.win32.tz_offset_secs())
+    }
+    jm.core.Local { now_unix: at, zone, first_day: jm.win32.first_day_of_week() }
+}
+
+pub fn App.load() -> App needs { Host } {
+    let local_data = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    let games = std.sys.Env.var("ProgramFiles(x86)") ?? "C:\\Program Files (x86)"
+    let home = std.sys.Env.var("USERPROFILE") ?? ""
+    let data = "$local_data\\JagexManager"
+    let paths = Paths {
+        data: data.clone()
+        settings: "$data\\settings.json"
+        vault: "$data\\vault.bin"
+        font: "$data\\fonts\\runescape.ttf"
+        repository: "$home\\.runelite\\repository2"
+        profiles: "$home\\.runelite\\profiles2\\profiles.json"
+        program: jm.win32.exe_path() ?? ""
+    }
+    let known = jm.core.known_programs(local_data, games)
+    let settings = jm.core.Settings.load(paths.settings, known)
+    let look = Look.runelite(false)
+    let a = App {
+        roster: jm.core.Roster.new()
+        local: read_local()
+        game_offered: jm.core.gamefont_available(paths.repository)
+        dark: jm.win32.system_is_dark()
+        contrast: jm.win32.high_contrast()
+        accent: read_accent()
+        look
+        page: Page { look }
+        settings, known, paths
+    }
+    a.roster.sort = a.settings.sort
+    a.roster.keep_placement = a.settings.keep_placement
+    a.show_font(a.settings.use_game_font)
+    a.show_theme()
+    a.show_settings()
+    a
+}
+
+pub fn App.say(mut a: App, text: str) {
+    a.page.status = .Some(text.clone())
+    a.page.status_action = .None
+    a.suggested = .None
+}
+
+pub fn App.suggest(mut a: App, text: str, label: str, move act: Msg) {
+    a.page.status = .Some(text.clone())
+    a.page.status_action = .Some(label.clone())
+    a.suggested = .Some(move act)
+}
+
+pub fn App.save(mut a: App) -> bool needs { Host } {
+    let error: Option<str> = try {
+        jm.win32.vault_save(a.paths.vault, a.roster.to_accounts())?
+        .None
+    } catch {
+        jm.win32.Win32Error { message, .. } => .Some(message)
+        std.sys.IoError { path, kind } => .Some(jm.win32.io_text(std.sys.IoError { path, kind }))
+    }
+    if error is .Some(text) {
+        a.say(text)
+        return false
+    }
+    true
+}
+
+pub fn App.save_quietly(a: App) needs { Host } {
+    try {
+        jm.win32.vault_save(a.paths.vault, a.roster.to_accounts())?
+    } catch {
+        jm.win32.Win32Error { .. } => ()
+        std.sys.IoError { .. } => ()
+    }
+}
+
+pub fn App.fresh_id(mut a: App) -> u64 {
+    a.last_id += 1
+    a.last_id
+}
+
+pub fn App.character(a: App, id: str) -> Option<jm.core.CharacterView> {
+    let .Some((account, found)) = a.roster.find_character(id) else { return .None }
+    if found != id { return .None }
+    a.roster.character_view(account, found, a.local)
+}
+
+pub fn App.account(a: App, id: str) -> Option<jm.core.AccountView> {
+    for i in 0..a.roster.accounts.len() {
+        if a.roster.accounts[i].account.id == id { return .Some(a.roster.account_view(i, a.local)) }
+    }
+    .None
+}
+
+pub fn App.group(a: App, name: str) -> Option<jm.core.GroupView> {
+    for g in a.roster.groups() {
+        if jm.core.same_text(g.name, name) { return .Some(g.clone()) }
+    }
+    .None
+}
+
+pub fn App.client_at(a: App, id: str) -> Option<u64> {
+    for i in 0..a.clients.len() {
+        if a.clients[i].0 == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn App.visible(a: App) -> bool needs { jm.win32.Win32Sys } { a.hwnd != 0 && jm.win32.is_visible(a.hwnd) }
+
+pub fn App.confirm(a: App, question: str, title: str) -> bool needs { jm.win32.Win32Sys } {
+    jm.win32.confirm(a.hwnd, question, title)
+}
+
+pub fn App.show_theme(mut a: App) {
+    let look = match a.settings.theme {
+        .RuneLite => if a.contrast { Look.deep(a.accent, a.game) } else { Look.runelite(a.game) }
+        .Dark => Look.deep(a.accent, a.game)
+        .Light => Look.pale(a.accent, a.game)
+        .System => if a.dark { Look.deep(a.accent, a.game) } else { Look.pale(a.accent, a.game) }
+    }
+    look.hinted = a.hinted
+    a.look = look
+    a.page.look = look
+}
+
+pub fn App.show_font(mut a: App, wanted: bool) needs { std.sys.Fs } {
+    let had = a.game
+    a.game = jm.core.gamefont_sync(wanted, a.paths.repository, a.paths.font)
+    if a.game && !had { a.faces_stale = true }
+    a.show_theme()
+}
+
+pub fn App.show_settings(mut a: App) needs { Host } {
+    let program = a.settings.find_program(a.known, .None, .None)
+    let options = a.settings.options.lookup(program.name) ?? ""
+    if jm.core.trim_text(a.options.value) != options { a.options.set(options) }
+    a.shown = Shown {
+        status: program.status()
+        removable: a.settings.removable(program.name)
+        launcher: jm.win32.Launcher.installed()
+        autostart: jm.win32.Autostart.current().enabled()
+    }
+}
+
+pub fn gap_text(gap: i32) -> str { if gap == 0 { "No wait" } else { "$gap seconds" } }
+
+pub fn theme_text(theme: jm.core.Theme) -> str {
+    match theme {
+        .RuneLite => "RuneLite"
+        .System => "Use Windows setting"
+        .Light => "Light"
+        .Dark => "Dark"
+    }
+}
+
+pub fn sort_text(sort: jm.core.Sort) -> str {
+    match sort {
+        .Jagex => "Jagex order"
+        .Played => "Last played"
+    }
+}
+
+priv fn card_of(view: jm.core.AccountView) -> AccountCard {
+    let rows: Vec<CharacterRow> = []
+    for c in view.characters {
+        if c.visible {
+            rows.push(CharacterRow {
+                id: c.id.clone()
+                name: c.name.clone()
+                membership: c.membership.clone()
+                membership_note: c.membership_note.clone() ?? ""
+                member: c.member
+                left: c.membership_left.clone()
+                lapsing: c.lapsing
+                detail: c.detail.clone()
+                stats: c.stats.clone()
+                note: c.note.clone()
+                running: c.running
+                ready: c.ready
+                hidden: c.hidden
+            })
+        }
+    }
+    AccountCard {
+        id: view.id.clone()
+        name: view.name.clone()
+        summary: view.summary.clone()
+        expired: view.expired
+        rows
+        hidden_link: if view.hidden_offered { .Some(view.hidden_link.clone()) } else { .None }
+    }
+}
+
+pub fn App.show(mut a: App) needs { std.sys.Clock } {
+    a.local.now_unix = now()
+    let cards: Vec<AccountCard> = []
+    for view in a.roster.account_views(a.local) {
+        if view.matched { cards.push(card_of(view)) }
+    }
+    let groups: Vec<GroupRow> = []
+    if a.roster.groups_offered() {
+        for g in a.roster.groups() {
+            groups.push(GroupRow { name: g.name.clone(), detail: g.detail.clone() })
+        }
+    }
+    a.page.any = !a.roster.accounts.is_empty()
+    a.page.cards = cards
+    a.page.groups = groups
+    a.page.searchable = a.roster.searchable()
+    a.page.search = a.search.clone()
+    a.page.options = a.options.clone()
+    a.page.lost = if a.roster.matched() { .None } else { .Some("No characters match \u{201C}${a.roster.search}\u{201D}.") }
+    a.page.launcher = a.shown.launcher
+    a.page.client = a.settings.find_program(a.known, .None, .None).name
+    a.page.client_status = a.shown.status.clone()
+    a.page.client_removable = a.shown.removable
+    a.page.gap = gap_text(a.settings.gap)
+    a.page.theme = theme_text(a.settings.theme)
+    a.page.font = if a.game { "RuneScape" } else { "Default" }
+    a.page.sort = sort_text(a.settings.sort)
+    a.page.autostart = a.shown.autostart
+    a.page.tray = a.settings.use_tray
+    a.page.warn = a.settings.warn_membership
+    a.page.levels = a.settings.show_levels
+    a.page.updates = a.settings.check_updates
+    a.page.placement = a.settings.keep_placement
+    a.page.hotkeys = a.settings.use_hotkeys
+    a.page.folder = a.paths.data.clone()
+    a.stale = false
+}
+
+pub fn App.rest(mut a: App) needs { Host } {
+    if a.hwnd == 0 || !(jm.win32.is_minimised(a.hwnd) || !jm.win32.is_visible(a.hwnd)) { return }
+    a.roster.arrange()
+    jm.win32.trim_working_set()
+}
+
+pub fn App.hide_to_tray(mut a: App) needs { Host } {
+    if !a.settings.use_tray { return }
+    let shown = match a.inbox {
+        .Some(inbox) => inbox.show_tray()
+        .None => false
+    }
+    if shown {
+        a.tray = true
+        a.hidden = true
+    }
+}
+
+pub fn App.restore(mut a: App) needs { Host } {
+    if a.hwnd == 0 { return }
+    if !a.visible() { a.roster.arrange() }
+    if a.inbox is .Some(inbox) { inbox.hide_tray() }
+    a.tray = false
+    a.balloon = .None
+    a.hidden = false
+    a.rising = true
+}
+
+pub fn App.tell(mut a: App, title: str, text: str, move act: Option<Msg>) -> bool needs { Host } {
+    if !a.tray { return false }
+    let told = match a.inbox {
+        .Some(inbox) => inbox.tell(title, text)
+        .None => false
+    }
+    if told { a.balloon = move act }
+    told
+}
+
+pub fn App.is_fresh(a: App) -> bool needs { std.sys.Clock } { now() - a.refreshed < FRESH }

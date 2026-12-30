@@ -1,0 +1,32 @@
+namespace jm.app
+
+pub shareable extern service Bell {
+    fn wake() = "jm_app_wake"
+}
+
+pub extern service Shim {
+    fn unpack_font(path: [u8], which: u32) -> u32 = "jm_app_unpack_font"
+    fn pixel_font(source: [u8], family: [u8], target: [u8], px: u32, bold: u32, italic: u32) -> u32 = "jm_app_pixel_font"
+    fn plain_text() -> u32 = "jm_app_plain_text"
+    fn listen(window: u64) = "jm_app_listen"
+    fn own(child: u64, owner: u64) = "jm_app_own"
+    fn release(owner: u64) = "jm_app_release"
+    fn edge(window: u64, color: u32, small: u32) = "jm_app_edge"
+    fn origin(window: u64, mut x: i32, mut y: i32) = "jm_app_origin"
+    fn accent(step: u32) -> u32 = "jm_app_accent"
+    fn desktop(mut out: [u8]) -> u32 = "jm_app_desktop"
+    fn leave(code: u32) = "jm_app_leave"
+}
+
+pub fn read_accent() -> Accent needs { Shim } {
+    let light = Shim.accent(1u32)
+    let deep = Shim.accent(4u32)
+    if light == 0u32 || deep == 0u32 { return BLUE }
+    Accent { light: light & 0xFFFFFFu32, deep: deep & 0xFFFFFFu32 }
+}
+
+pub fn desktop() -> str needs { Shim } {
+    let buf = Vec.filled(2048, 0u8)
+    let len = Shim.desktop(mut buf)
+    std.text.from_utf8(buf.slice(0, len.to_u64())) catch { std.Malformed { .. } => "" }
+}

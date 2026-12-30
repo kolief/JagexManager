@@ -1,0 +1,579 @@
+namespace jm.win32
+
+@derive(Eq)
+pub struct Win32Error {
+    pub message: str
+}
+
+pub shareable extern service LauncherSys {
+    fn launcher_close(install_path: [u8]) -> i32 = "jm_win32_launcher_close"
+}
+
+pub extern service Win32Sys {
+    fn ping() -> i32 = "jm_win32_ping"
+
+    fn dpapi_protect(
+        data: [u8],
+        mut out: [u8],
+        mut out_len: u64
+    ) -> i32 = "jm_win32_dpapi_protect"
+
+    fn dpapi_unprotect(
+        data: [u8],
+        mut out: [u8],
+        mut out_len: u64
+    ) -> i32 = "jm_win32_dpapi_unprotect"
+
+    fn cred_read_jagex(
+        mut out: [u8],
+        mut out_len: u64
+    ) -> i32 = "jm_win32_cred_read_jagex"
+
+    fn client_start(
+        path: [u8],
+        args: [u8],
+        session_id: [u8],
+        char_id: [u8],
+        display_name: [u8],
+        mut step: i32,
+        mut error: u32
+    ) -> u64 = "jm_win32_client_start"
+
+    fn client_running(handle: u64) -> i32 = "jm_win32_client_running"
+    fn client_watch_and_crashed(handle: u64) -> i32 = "jm_win32_client_watch_and_crashed"
+    fn client_stop(handle: u64) -> i32 = "jm_win32_client_stop"
+    fn client_close(handle: u64) = "jm_win32_client_close"
+    fn client_has_window(handle: u64) -> i32 = "jm_win32_client_has_window"
+    fn client_active(handle: u64) -> i32 = "jm_win32_client_active"
+    fn client_focus(handle: u64) -> i32 = "jm_win32_client_focus"
+
+    fn client_locate(
+        handle: u64,
+        mut out_left: i32,
+        mut out_top: i32,
+        mut out_width: i32,
+        mut out_height: i32,
+        mut out_maximised: i32
+    ) -> i32 = "jm_win32_client_locate"
+
+    fn client_place(
+        handle: u64,
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+        maximised: i32
+    ) -> i32 = "jm_win32_client_place"
+
+    fn client_normalise(handle: u64) -> i32 = "jm_win32_client_normalise"
+
+    fn client_move(
+        handle: u64,
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32
+    ) -> i32 = "jm_win32_client_move"
+
+    fn screens_work_areas(mut out_ints: [i32]) -> i32 = "jm_win32_screens_work_areas"
+
+    fn autostart_get(
+        key_path: [u8],
+        mut out: [u8],
+        mut out_len: u64
+    ) -> i32 = "jm_win32_autostart_get"
+
+    fn autostart_set(
+        key_path: [u8],
+        command: [u8]
+    ) -> i32 = "jm_win32_autostart_set"
+
+    fn autostart_clear(key_path: [u8]) -> i32 = "jm_win32_autostart_clear"
+
+    fn shortcut_create(
+        lnk_path: [u8],
+        target: [u8],
+        args: [u8],
+        desc: [u8],
+        work_dir: [u8]
+    ) -> i32 = "jm_win32_shortcut_create"
+
+    fn clipboard_set_private(text: [u8]) -> i32 = "jm_win32_clipboard_set_private"
+
+    fn mutex_acquire(name: [u8]) -> u64 = "jm_win32_mutex_acquire"
+    fn mutex_release(handle: u64) = "jm_win32_mutex_release"
+    fn pipe_name(mut out: [u8], mut out_len: u64) -> i32 = "jm_win32_pipe_name"
+    fn relay_send(pipe_name: [u8], msg: [u8]) -> i32 = "jm_win32_relay_send"
+    fn relay_listen(pipe_name: [u8]) -> u64 = "jm_win32_relay_listen"
+    fn relay_poll(server: u64, mut out: [u8], mut out_len: u64) -> i32 = "jm_win32_relay_poll"
+    fn relay_close(server: u64) = "jm_win32_relay_close"
+
+    fn trim_working_set() = "jm_win32_trim_working_set"
+    fn sleep_ms(ms: u32) = "jm_win32_sleep_ms"
+    fn open_url(url: [u8]) -> i32 = "jm_win32_open_url"
+    fn open_folder(path: [u8]) -> i32 = "jm_win32_open_folder"
+    fn exe_path(mut out: [u8], mut out_len: u64) -> i32 = "jm_win32_exe_path"
+    fn launcher_running() -> i32 = "jm_win32_launcher_running"
+    fn launcher_start(install_path: [u8], mut error: u32) -> i32 = "jm_win32_launcher_start"
+
+    fn login_open(
+        owner: u64,
+        data: [u8],
+        url: [u8],
+        redirects: [u8],
+        dark: i32,
+        back: u32,
+        text: u32,
+        line: u32
+    ) -> u64 = "jm_win32_login_open"
+
+    fn login_poll(login: u64, mut out: [u8], mut out_len: u64) -> i32 = "jm_win32_login_poll"
+    fn login_visit(login: u64, url: [u8], redirects: [u8]) = "jm_win32_login_visit"
+    fn login_close(login: u64) = "jm_win32_login_close"
+    fn is_redirect(url: [u8], redirects: [u8]) -> i32 = "jm_win32_is_redirect"
+    fn page_address(url: [u8], mut out: [u8], mut out_len: u64) -> i32 = "jm_win32_page_address"
+    fn clear_profiles(data: [u8]) = "jm_win32_clear_profiles"
+
+    fn inbox_open() -> u64 = "jm_win32_inbox_open"
+    fn inbox_poll(inbox: u64, mut x: i32, mut y: i32) -> i32 = "jm_win32_inbox_poll"
+    fn inbox_window(inbox: u64) -> u64 = "jm_win32_inbox_window"
+    fn inbox_close(inbox: u64) = "jm_win32_inbox_close"
+    fn tray_show(inbox: u64) -> i32 = "jm_win32_tray_show"
+    fn tray_hide(inbox: u64) -> i32 = "jm_win32_tray_hide"
+    fn tray_tell(inbox: u64, title: [u8], text: [u8]) -> i32 = "jm_win32_tray_tell"
+    fn keys_take(inbox: u64) -> i32 = "jm_win32_keys_take"
+    fn keys_free(inbox: u64) -> i32 = "jm_win32_keys_free"
+
+    fn jumps_show(program: [u8], entries: [u8]) -> i32 = "jm_win32_jumps_show"
+    fn message_box(owner: u64, text: [u8], title: [u8], style: u32) -> i32 = "jm_win32_message_box"
+    fn find_window(title: [u8]) -> u64 = "jm_win32_find_window"
+    fn wake_window(hwnd: u64) = "jm_win32_wake_window"
+    fn error_text(code: u32, mut out: [u8], mut out_len: u64) -> i32 = "jm_win32_error_text"
+    fn file_exists(path: [u8]) -> i32 = "jm_win32_file_exists"
+    fn delete_file(path: [u8]) -> u32 = "jm_win32_delete_file"
+    fn utc_stamp(mut out: [u8], mut out_len: u64) -> i32 = "jm_win32_utc_stamp"
+    fn high_contrast() -> i32 = "jm_win32_high_contrast"
+    fn cursor(mut x: i32, mut y: i32) = "jm_win32_cursor"
+    fn screen_at(x: i32, y: i32, mut out: [i32]) -> i32 = "jm_win32_screen_at"
+    fn window_area(hwnd: u64, mut out: [i32]) -> i32 = "jm_win32_window_area"
+    fn window_visible(hwnd: u64) -> i32 = "jm_win32_window_visible"
+    fn window_minimised(hwnd: u64) -> i32 = "jm_win32_window_minimised"
+    fn minimise_window(hwnd: u64, activate: i32) -> i32 = "jm_win32_minimise_window"
+    fn activate_window(hwnd: u64) -> i32 = "jm_win32_activate_window"
+
+    fn open_file_dialog(
+        owner_hwnd: u64,
+        title: [u8],
+        filter_desc: [u8],
+        filter_ext: [u8],
+        mut out_buf: [u8],
+        mut out_len: u64
+    ) -> i32 = "jm_win32_open_file_dialog"
+
+    fn save_file_dialog(
+        owner_hwnd: u64,
+        title: [u8],
+        filter_desc: [u8],
+        filter_ext: [u8],
+        default_name: [u8],
+        mut out_buf: [u8],
+        mut out_len: u64
+    ) -> i32 = "jm_win32_save_file_dialog"
+
+    fn set_window_dark_mode(hwnd: u64, dark: i32) -> i32 = "jm_win32_set_window_dark_mode"
+    fn show_window(hwnd: u64, show: i32) -> i32 = "jm_win32_show_window"
+    fn system_is_dark() -> i32 = "jm_win32_system_is_dark"
+    fn first_day_of_week() -> i32 = "jm_win32_first_day_of_week"
+    fn tz_offset_secs() -> i64 = "jm_win32_tz_offset_secs"
+}
+
+pub fn dpapi_protect(data: [u8]) -> Vec<u8> needs { Win32Sys } fails { Win32Error } {
+    let initial_cap: u64 = data.len + 512
+    let buf = Vec.filled(initial_cap, 0u8)
+    let out_len: u64 = 0
+    let rc = Win32Sys.dpapi_protect(data, mut buf, mut out_len)
+    if rc == 0 {
+        return buf.slice(0, out_len)
+    }
+    if rc == 1 && out_len > 0 {
+        let buf2 = Vec.filled(out_len, 0u8)
+        let out_len2: u64 = 0
+        let rc2 = Win32Sys.dpapi_protect(data, mut buf2, mut out_len2)
+        if rc2 == 0 {
+            return buf2.slice(0, out_len2)
+        }
+    }
+    fail Win32Error { message: "DPAPI protect failed." }
+}
+
+pub fn dpapi_unprotect(data: [u8]) -> Vec<u8> needs { Win32Sys } fails { Win32Error } {
+    let initial_cap: u64 = if data.len > 64 { data.len } else { 64 }
+    let buf = Vec.filled(initial_cap, 0u8)
+    let out_len: u64 = 0
+    let rc = Win32Sys.dpapi_unprotect(data, mut buf, mut out_len)
+    if rc == 0 {
+        return buf.slice(0, out_len)
+    }
+    if rc == 1 && out_len > 0 {
+        let buf2 = Vec.filled(out_len, 0u8)
+        let out_len2: u64 = 0
+        let rc2 = Win32Sys.dpapi_unprotect(data, mut buf2, mut out_len2)
+        if rc2 == 0 {
+            return buf2.slice(0, out_len2)
+        }
+    }
+    fail Win32Error { message: "DPAPI unprotect failed." }
+}
+
+pub fn trim_working_set() needs { Win32Sys } {
+    Win32Sys.trim_working_set()
+}
+
+pub fn sleep_ms(ms: u32) needs { Win32Sys } {
+    Win32Sys.sleep_ms(ms)
+}
+
+pub fn open_url(url: str) -> bool needs { Win32Sys } {
+    let raw = std.bytes.of_str(url)
+    Win32Sys.open_url(raw) != 0
+}
+
+pub fn open_folder(path: str) -> bool needs { Win32Sys } {
+    let raw = std.bytes.of_str(path)
+    Win32Sys.open_folder(raw) != 0
+}
+
+pub fn exe_path() -> Option<str> needs { Win32Sys } {
+    let buf = Vec.filled(1024, 0u8)
+    let out_len: u64 = 0
+    let rc = Win32Sys.exe_path(mut buf, mut out_len)
+    if rc == 0 {
+        let s = std.text.from_utf8(buf.slice(0, out_len)) catch { std.Malformed { .. } => return .None }
+        return .Some(s)
+    }
+    if rc == 1 && out_len > 0 {
+        let buf2 = Vec.filled(out_len, 0u8)
+        let out_len2: u64 = 0
+        let rc2 = Win32Sys.exe_path(mut buf2, mut out_len2)
+        if rc2 == 0 {
+            let s = std.text.from_utf8(buf2.slice(0, out_len2)) catch { std.Malformed { .. } => return .None }
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+pub fn clipboard_set_private(text: str) needs { Win32Sys } fails { Win32Error } {
+    let raw = std.bytes.of_str(text)
+    if Win32Sys.clipboard_set_private(raw) != 0 {
+        fail Win32Error { message: "The clipboard is in use by another program. Try again." }
+    }
+}
+
+pub fn screens_work_areas() -> Vec<jm.core.Area> needs { Win32Sys } {
+    let buf = Vec.filled(256, 0i32)
+    let count = Win32Sys.screens_work_areas(mut buf)
+    let out: Vec<jm.core.Area> = []
+    if count <= 0 {
+        return out
+    }
+    let n = count.to_u64()
+    for i in 0..n {
+        let base = i * 4
+        out.push(jm.core.Area {
+            left: buf[base]
+            top: buf[base + 1]
+            width: buf[base + 2]
+            height: buf[base + 3]
+        })
+    }
+    out
+}
+
+pub const AUTOSTART_RUN_KEY: str = r"Software\Microsoft\Windows\CurrentVersion\Run"
+pub const AUTOSTART_MINIMISED: str = "--minimised"
+priv const AUTOSTART_EARLIER_FLAG: str = "--hidden"
+
+pub struct Autostart {
+    pub key: str
+    pub program: Option<str>
+}
+
+pub fn Autostart.current() -> Autostart needs { Win32Sys } {
+    Autostart {
+        key: AUTOSTART_RUN_KEY
+        program: exe_path()
+    }
+}
+
+priv fn read_entry(key: str) -> Option<str> needs { Win32Sys } fails { Win32Error } {
+    let raw_key = std.bytes.of_str(key)
+    loop (cap: u64 = 1024) {
+        let buf = Vec.filled(cap, 0u8)
+        let len: u64 = 0
+        let rc = Win32Sys.autostart_get(raw_key, mut buf, mut len)
+        if rc == -2 {
+            return .None
+        }
+        if rc == 1 && len > cap {
+            continue(len)
+        }
+        if rc != 0 {
+            fail Win32Error { message: "The Windows startup entry could not be read." }
+        }
+        let text = std.text.from_utf8(buf.slice(0, len)) catch { std.Malformed { .. } => return .None }
+        return .Some(text)
+    }
+}
+
+pub fn Autostart.saved(a: Autostart) -> Option<str> needs { Win32Sys } {
+    read_entry(a.key) catch { Win32Error { .. } => .None }
+}
+
+pub fn Autostart.enabled(a: Autostart) -> bool needs { Win32Sys } {
+    a.saved().is_some()
+}
+
+priv fn autostart_command(program: str) -> str {
+    "\"$program\" $AUTOSTART_MINIMISED"
+}
+
+priv fn autostart_target(saved: str) -> str {
+    if saved.starts_with("\"") {
+        let end = saved.find_from("\"", 1) catch { NotFound { .. } => 0u64 }
+        if end > 0 {
+            return saved[1..end].clone()
+        }
+    }
+    let parts = saved.split(" ")
+    if parts.len() > 0 {
+        return parts[0].clone()
+    }
+    saved.clone()
+}
+
+pub fn Autostart.set(a: Autostart, enabled: bool) needs { Win32Sys } fails { Win32Error } {
+    let key_bytes = std.bytes.of_str(a.key)
+    if enabled {
+        let .Some(prog) = a.program else {
+            fail Win32Error { message: "JagexManager could not find its own program file, so it cannot start with Windows." }
+        }
+        if !std.path.is_fully_qualified_win(prog) {
+            fail Win32Error { message: "JagexManager could not find its own program file, so it cannot start with Windows." }
+        }
+        let cmd = autostart_command(prog)
+        let cmd_bytes = std.bytes.of_str(cmd)
+        if Win32Sys.autostart_set(key_bytes, cmd_bytes) != 0 {
+            fail Win32Error { message: "Could not write Windows startup registry entry." }
+        }
+    } else {
+        if Win32Sys.autostart_clear(key_bytes) != 0 {
+            fail Win32Error { message: "Could not remove Windows startup registry entry." }
+        }
+    }
+}
+
+pub fn Autostart.repair(a: Autostart) -> bool needs { Win32Sys } {
+    let entry = read_entry(a.key) catch { Win32Error { .. } => return false }
+    let .Some(saved) = entry else { return true }
+    let .Some(program) = a.program else { return true }
+    if saved == autostart_command(program) || !std.path.is_fully_qualified_win(program) {
+        return true
+    }
+    if saved.ends_with(AUTOSTART_EARLIER_FLAG) || !file_exists(autostart_target(saved)) {
+        a.set(true) catch { Win32Error { .. } => return false }
+    }
+    true
+}
+
+priv fn is_invalid_win_filename_byte(b: u8) -> bool {
+    if b < 32u8 {
+        return true
+    }
+    b == 60u8 || b == 62u8 || b == 58u8 || b == 34u8
+        || b == 47u8 || b == 92u8 || b == 124u8 || b == 63u8 || b == 42u8
+}
+
+pub fn shortcut_safe_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if is_invalid_win_filename_byte(b) {
+            out.push_byte(95u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let raw = out.to_str() catch { std.Malformed { .. } => "JagexManager" }
+    let trimmed = raw.trim()
+    let end = trimmed.len()
+    loop (e: u64 = end) {
+        if e == 0 {
+            return "JagexManager"
+        }
+        let last = trimmed.byte(e - 1)
+        if last == 46u8 || last == 32u8 {
+            continue(e - 1)
+        }
+        return trimmed[0..e].clone()
+    }
+}
+
+pub fn shortcut_create(
+    folder: str,
+    name: str,
+    program: str,
+    arguments: str,
+    description: str
+) -> str needs { Win32Sys } fails { Win32Error } {
+    let safe = shortcut_safe_name(name)
+    let lnk_path = join_path(folder, "${safe}.lnk")
+    let work_dir = parent_folder(program)
+
+    let rc = Win32Sys.shortcut_create(
+        std.bytes.of_str(lnk_path),
+        std.bytes.of_str(program),
+        std.bytes.of_str(arguments),
+        std.bytes.of_str(description),
+        std.bytes.of_str(work_dir)
+    )
+    if rc != 0 {
+        fail Win32Error { message: "Could not create Windows shortcut." }
+    }
+    lnk_path
+}
+
+pub const INSTANCE_MUTEX_NAME: str = r"Local\JagexManager"
+
+pub struct InstanceLock {
+    priv handle: u64
+}
+
+pub fn InstanceLock.acquire(name: str) -> Option<InstanceLock> needs { Win32Sys } {
+    let h = Win32Sys.mutex_acquire(std.bytes.of_str(name))
+    if h == 0 {
+        return .None
+    }
+    .Some(InstanceLock { handle: h })
+}
+
+pub fn InstanceLock.release(move lock: InstanceLock) needs { Win32Sys } {
+    if lock.handle != 0 {
+        Win32Sys.mutex_release(lock.handle)
+    }
+}
+
+pub fn relay_pipe_name() -> str needs { Win32Sys } fails { Win32Error } {
+    let buf = Vec.filled(512, 0u8)
+    let out_len: u64 = 0
+    let rc = Win32Sys.pipe_name(mut buf, mut out_len)
+    if rc == 0 {
+        return std.text.from_utf8(buf.slice(0, out_len)) catch {
+            std.Malformed { .. } => fail Win32Error { message: "Invalid UTF-8 in pipe name." }
+        }
+    }
+    if rc == 1 && out_len > 0 {
+        let buf2 = Vec.filled(out_len, 0u8)
+        let out_len2: u64 = 0
+        let rc2 = Win32Sys.pipe_name(mut buf2, mut out_len2)
+        if rc2 == 0 {
+            return std.text.from_utf8(buf2.slice(0, out_len2)) catch {
+                std.Malformed { .. } => fail Win32Error { message: "Invalid UTF-8 in pipe name." }
+            }
+        }
+    }
+    fail Win32Error { message: "Could not determine named pipe name." }
+}
+
+pub fn relay_send(pipe_name: str, payload: str) -> bool needs { Win32Sys } {
+    Win32Sys.relay_send(std.bytes.of_str(pipe_name), std.bytes.of_str(payload)) != 0
+}
+
+pub struct RelayServer {
+    priv handle: u64
+}
+
+pub fn RelayServer.listen(pipe_name: str) -> RelayServer needs { Win32Sys } fails { Win32Error } {
+    let h = Win32Sys.relay_listen(std.bytes.of_str(pipe_name))
+    if h == 0 {
+        fail Win32Error { message: "Could not listen on named pipe." }
+    }
+    RelayServer { handle: h }
+}
+
+pub fn RelayServer.poll(srv: RelayServer) -> Option<str> needs { Win32Sys } {
+    let buf = Vec.filled(1024, 0u8)
+    let len: u64 = 0
+    if Win32Sys.relay_poll(srv.handle, mut buf, mut len) == 0 {
+        return .None
+    }
+    let text = std.text.from_utf8(buf.slice(0, len)) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+pub fn RelayServer.close(move srv: RelayServer) needs { Win32Sys } {
+    if srv.handle != 0 {
+        Win32Sys.relay_close(srv.handle)
+    }
+}
+
+pub fn open_file_dialog(owner_hwnd: u64, title: str, filter_desc: str, filter_ext: str) -> Option<str> needs { Win32Sys } {
+    let buf = Vec.filled(32768, 0u8)
+    let out_len: u64 = 0
+    let rc = Win32Sys.open_file_dialog(
+        owner_hwnd,
+        std.bytes.of_str(title),
+        std.bytes.of_str(filter_desc),
+        std.bytes.of_str(filter_ext),
+        mut buf,
+        mut out_len
+    )
+    if rc == 1 && out_len > 0 {
+        let s = std.text.from_utf8(buf.slice(0, out_len)) catch { std.Malformed { .. } => return .None }
+        return .Some(s)
+    }
+    .None
+}
+
+pub fn save_file_dialog(owner_hwnd: u64, title: str, filter_desc: str, filter_ext: str, default_name: str) -> Option<str> needs { Win32Sys } {
+    let buf = Vec.filled(32768, 0u8)
+    let out_len: u64 = 0
+    let rc = Win32Sys.save_file_dialog(
+        owner_hwnd,
+        std.bytes.of_str(title),
+        std.bytes.of_str(filter_desc),
+        std.bytes.of_str(filter_ext),
+        std.bytes.of_str(default_name),
+        mut buf,
+        mut out_len
+    )
+    if rc == 1 && out_len > 0 {
+        let s = std.text.from_utf8(buf.slice(0, out_len)) catch { std.Malformed { .. } => return .None }
+        return .Some(s)
+    }
+    .None
+}
+
+pub fn set_window_dark_mode(hwnd: u64, dark: bool) needs { Win32Sys } {
+    let _ = Win32Sys.set_window_dark_mode(hwnd, if dark { 1 } else { 0 })
+}
+
+pub fn show_window(hwnd: u64, show: bool) needs { Win32Sys } {
+    let _ = Win32Sys.show_window(hwnd, if show { 1 } else { 0 })
+}
+
+pub fn system_is_dark() -> bool needs { Win32Sys } {
+    Win32Sys.system_is_dark() != 0
+}
+
+pub fn first_day_of_week() -> u8 needs { Win32Sys } {
+    let d = Win32Sys.first_day_of_week()
+    if d < 0 || d > 6 {
+        return 0u8
+    }
+    d.to_u8()
+}
+
+pub fn tz_offset_secs() -> i64 needs { Win32Sys } {
+    Win32Sys.tz_offset_secs()
+}

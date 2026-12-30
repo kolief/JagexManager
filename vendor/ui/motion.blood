@@ -1,0 +1,33 @@
+namespace ui
+
+@derive(Eq, Show, Copy)
+pub enum MotionPref {
+    Full
+    Reduced
+    Instant
+}
+
+@derive(Eq, Show, Copy)
+pub enum Prop {
+    X
+    Y
+    Alpha
+    Shared
+    Scroll
+    Width
+    Height
+    Radius
+    Border
+    Red
+    Green
+    Blue
+    FillAlpha
+    OffsetW
+    OffsetH
+    Scale
+    Rotation
+}
+
+pub fn Prop.rest(p: ui.Prop) -> f32 {
+    if p == ui.Prop.Scale || p == ui.Prop.Alpha || p == ui.Prop.Shared { 1.0 } else { 0.0 }
+}

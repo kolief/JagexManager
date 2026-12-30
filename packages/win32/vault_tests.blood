@@ -1,0 +1,214 @@
+namespace jm.win32
+
+test "vault_load missing file returns empty vec" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_vault_missing_") catch {
+                std.sys.IoError { .. } => {
+                    assert(false)
+                    return
+                }
+            }
+            defer {
+                std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => {} }
+            }
+
+            let path = join_path(tmp.path(), "accounts.vault")
+            let loaded = vault_load(path) catch {
+                Win32Error { .. } => {
+                    assert(false)
+                    return
+                }
+                jm.core.BackupError { .. } => {
+                    assert(false)
+                    return
+                }
+                std.sys.IoError { .. } => {
+                    assert(false)
+                    return
+                }
+            }
+            assert(loaded.len() == 0)
+        }
+    }
+}
+
+test "vault_save and vault_load round-trip with real DPAPI" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_vault_rt_") catch {
+                std.sys.IoError { .. } => {
+                    assert(false)
+                    return
+                }
+            }
+            defer {
+                std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => {} }
+            }
+
+            let path = join_path(tmp.path(), "accounts.vault")
+
+            let pref = jm.core.Preference.empty()
+            pref.nickname = .Some("Main")
+            pref.choice = .Some("RuneLite")
+            pref.groups.push("Mains")
+
+            let prefs: Map<str, jm.core.Preference> = Map.new()
+            prefs.insert("char-1", move pref)
+
+            let ch = jm.core.Character {
+                id: "char-1"
+                name: "Zezima"
+                membership: .Some(jm.core.Membership {
+                    ends_unix: .Some(1767225600)
+                    renews: true
+                })
+            }
+
+            let acc = jm.core.Account {
+                id: "acc-1"
+                name: "player@example.com"
+                session_id: "sess-secret-123"
+                characters: [ch]
+                preferences: prefs
+                credentials: .Some(jm.core.Credentials {
+                    access_token: "at-1"
+                    refresh_token: "rt-2"
+                    id_token: id_token(r#"{"sub":"acc-1","iat":1}"#)
+                })
+            }
+
+            let saved: Vec<jm.core.Account> = [acc]
+
+            vault_save(path, saved) catch {
+                Win32Error { .. } => {
+                    assert(false)
+                    return
+                }
+                std.sys.IoError { .. } => {
+                    assert(false)
+                    return
+                }
+            }
+
+            let on_disk = std.sys.Fs.read(path) catch {
+                std.sys.IoError { .. } => {
+                    assert(false)
+                    return
+                }
+            }
+            assert(on_disk.len() > 0)
+            let plain_bytes = std.bytes.of_str(jm.core.accounts_to_json(saved))
+            assert(on_disk != plain_bytes)
+
+            let loaded = vault_load(path) catch {
+                Win32Error { .. } => {
+                    assert(false)
+                    return
+                }
+                jm.core.BackupError { .. } => {
+                    assert(false)
+                    return
+                }
+                std.sys.IoError { .. } => {
+                    assert(false)
+                    return
+                }
+            }
+            assert(loaded == saved)
+        }
+    }
+}
+
+test "vault_load fails BackupError on invalid utf8" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_vault_utf8_") catch {
+                std.sys.IoError { .. } => {
+                    assert(false)
+                    return
+                }
+            }
+            defer {
+                std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => {} }
+            }
+
+            let path = std.path.join(tmp.path(), "bad_utf8.vault")
+            let bad_utf8: Vec<u8> = [0xFFu8, 0xFEu8, 0x80u8]
+            let encrypted = dpapi_protect(bad_utf8) catch {
+                Win32Error { .. } => {
+                    assert(false)
+                    return
+                }
+            }
+            jm.core.disk_replace(path, encrypted) catch {
+                std.sys.IoError { .. } => {
+                    assert(false)
+                    return
+                }
+            }
+
+            let got_backup_err = false
+            let empty_res: Vec<jm.core.Account> = vault_load(path) catch {
+                jm.core.BackupError { .. } => {
+                    got_backup_err = true
+                    []
+                }
+                Win32Error { .. } => {
+                    assert(false)
+                    []
+                }
+                std.sys.IoError { .. } => {
+                    assert(false)
+                    []
+                }
+            }
+            assert(got_backup_err && empty_res.len() == 0)
+        }
+    }
+}
+
+test "vault_set_aside moves damaged file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("jm_vault_aside_") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            }
+        }
+        defer {
+            std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => {} }
+        }
+
+        let path = join_path(tmp.path(), "accounts.vault")
+        let damaged_bytes = std.bytes.of_str("corrupted-vault-data")
+        std.sys.Fs.write(path, damaged_bytes) catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            }
+        }
+
+        let target = vault_set_aside(path, "20260101_120000") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            }
+        }
+        assert(target == "$path.20260101_120000.damaged")
+
+        let orig_exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }
+        assert(!orig_exists)
+
+        let target_exists = std.sys.Fs.exists(target) catch { std.sys.IoError { .. } => false }
+        assert(target_exists)
+
+        let contents = std.sys.Fs.read(target) catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            }
+        }
+        assert(contents == damaged_bytes)
+    }
+}

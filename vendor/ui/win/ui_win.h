@@ -1,0 +1,370 @@
+#pragma once
+#include "../ui_host_abi.h"
+#include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define UI_FACE_MONO         4u
+#define UI_FACE_LIGHT        5u
+#define UI_FACE_TABULAR_MONO 6u
+#define UI_FACE_ICON         7u
+#define UI_FACE_USER         16u
+#define UI_FACE_SLOTS        256u
+static inline uint32_t ui_win_sanitize_caller_face(uint32_t face) {
+    if (face > UI_FACE_TABULAR_MONO && face < UI_FACE_USER) return 0u;
+    return face < UI_FACE_SLOTS ? face : 0u;
+}
+
+#ifndef UI_RUN_ON_LIGHT
+#define UI_RUN_ON_LIGHT      0x10u
+#endif
+#ifndef UI_RUN_ON_DARK
+#define UI_RUN_ON_DARK       0x20u
+#endif
+#define UI_RUN_OVERLAY       0x80u
+
+#define UI_FLAG_OVERLAY      4u
+#define UI_ATLAS_DIM         1024u
+#ifndef UI_NO_CLIP
+#define UI_NO_CLIP           0xFFFFFFFFu
+#endif
+
+static inline uint16_t ui_f32_to_f16_bits(float f) {
+    uint32_t u = 0u;
+    memcpy(&u, &f, 4u);
+    uint32_t sign = (u >> 16) & 0x8000u;
+    uint32_t exp  = (u >> 23) & 0xFFu;
+    uint32_t mant = u & 0x7FFFFFu;
+    if (exp == 0xFFu) return (uint16_t)(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+    int32_t new_exp = (int32_t)exp - 127 + 15;
+    if (new_exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    if (new_exp <= 0) {
+        if (new_exp < -10) return (uint16_t)sign;
+        mant |= 0x800000u;
+        uint32_t shift = (uint32_t)(14 - new_exp);
+        uint32_t round_bit = 1u << (shift - 1u);
+        return (uint16_t)(sign | ((mant + round_bit) >> shift));
+    }
+    uint32_t h = sign | ((uint32_t)new_exp << 10) | (mant >> 13);
+    if ((mant & 0x1000u) != 0u && ((mant & 0x0FFFu) != 0u || (h & 1u) != 0u)) h++;
+    return (uint16_t)h;
+}
+
+static inline float ui_f16_bits_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
+    uint32_t exp  = ((uint32_t)h >> 10) & 0x1Fu;
+    uint32_t mant = (uint32_t)h & 0x03FFu;
+    uint32_t u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            u = sign;
+        } else {
+            uint32_t e = 0u;
+            while ((mant & 0x0400u) == 0u) { mant <<= 1; e++; }
+            mant &= 0x03FFu;
+            u = sign | ((127u - 14u - e) << 23) | (mant << 13);
+        }
+    } else if (exp == 0x1Fu) {
+        u = sign | 0x7F800000u | (mant << 13);
+    } else {
+        u = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    memcpy(&f, &u, 4u);
+    return f;
+}
+
+static inline blood_f16x2 ui_f16x2(float a, float b) {
+    uint16_t bits[2] = { ui_f32_to_f16_bits(a), ui_f32_to_f16_bits(b) };
+    blood_f16x2 out;
+    memcpy(&out, bits, sizeof(out));
+    return out;
+}
+
+static inline blood_f16x4 ui_f16x4(float a, float b, float c, float d) {
+    uint16_t bits[4] = {
+        ui_f32_to_f16_bits(a), ui_f32_to_f16_bits(b),
+        ui_f32_to_f16_bits(c), ui_f32_to_f16_bits(d)
+    };
+    blood_f16x4 out;
+    memcpy(&out, bits, sizeof(out));
+    return out;
+}
+
+static inline float ui_win_srgb_to_lin(uint8_t c) {
+    float s = (float)c / 255.0f;
+    return s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
+}
+
+typedef struct UiText UiText;
+
+UiText        *ui_text_create(float scale);
+void           ui_text_destroy(UiText *t);
+void           ui_text_set_scale(UiText *t, float scale);
+void           ui_text_begin_frame(UiText *t);
+bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
+bool           ui_text_has_icon_face(const UiText *t);
+bool           ui_text_has_icon_glyph(const UiText *t, uint32_t codepoint);
+
+uint32_t       ui_text_face_style(const UiText *t, uint32_t face);
+uint32_t       ui_text_shape(
+    UiText *t,
+    const TextRun *runs, uint32_t run_count,
+    const uint8_t *text_bytes, uint64_t text_len,
+    bool overlay,
+    GlyphInst *out, uint32_t start, uint32_t cap,
+    ClipRect *clips, uint32_t *clip_count, uint32_t clip_cap, uint32_t frame_clips
+);
+uint32_t       ui_text_shape_band(
+    UiText *t,
+    const TextRun *runs, uint32_t run_count,
+    const uint8_t *text_bytes, uint64_t text_len,
+    bool overlay, uint32_t want_band,
+    GlyphInst *out, uint32_t start, uint32_t cap,
+    ClipRect *clips, uint32_t *clip_count, uint32_t clip_cap, uint32_t frame_clips
+);
+bool           ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1);
+const uint8_t *ui_text_atlas(const UiText *t);
+
+void           ui_text_mark_all_dirty(UiText *t);
+
+void           ui_text_mark_dirty_range(UiText *t, uint32_t y0, uint32_t y1);
+
+void           ui_text_set_cleartype(UiText *t, bool enabled);
+
+const uint8_t *ui_text_atlas_rgba(const UiText *t);
+bool           ui_text_take_dirty_rgba(UiText *t, uint32_t *y0, uint32_t *y1);
+void           ui_text_mark_dirty_rgba_range(UiText *t, uint32_t y0, uint32_t y1);
+
+void           ui_text_set_ct_mask(UiText *t, uint32_t *bits, uint32_t bit_cap);
+float          ui_text_measure(
+    UiText *t, float scale,
+    const uint8_t *text, uint64_t text_len,
+    float size_pt, uint32_t weight,
+    const uint8_t *family, uint64_t family_len
+);
+
+uint64_t       ui_text_field_offsets(
+    UiText *t, float scale,
+    const uint8_t *text, uint64_t text_len,
+    float size_pt, uint32_t face,
+    const uint64_t *bytes, uint64_t count,
+    float *out, uint64_t out_cap
+);
+
+bool           ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]);
+
+void           ui_text_shape_stats(const UiText *t, uint64_t *hits, uint64_t *misses);
+
+typedef enum UiWinSurfaceKind {
+    UI_WIN_SURFACE_HEADLESS = 0,
+    UI_WIN_SURFACE_DCOMP    = 1,
+    UI_WIN_SURFACE_HWND     = 2
+} UiWinSurfaceKind;
+
+typedef struct UiWinSurface {
+    UiWinSurfaceKind kind;
+    void            *hwnd;
+    bool             prefer_warp;
+    bool             is_overlay;
+    bool             theme_light;
+} UiWinSurface;
+
+typedef struct UiGpu UiGpu;
+
+void     ui_gpu_refresh_cleartype(void);
+UiGpu   *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
+void     ui_gpu_destroy(UiGpu *g);
+
+void     ui_gpu_set_theme(UiGpu *g, bool light);
+bool     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
+uint64_t ui_gpu_pending_fence(UiGpu *g, uint64_t token);
+
+void     ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count);
+uint64_t ui_gpu_render(
+    UiGpu *g,
+    const QuadInst *quads, uint32_t quad_count,
+    const TriInst *tris, uint32_t tri_count,
+    const TextRun *runs, uint32_t run_count,
+    const uint8_t *text_bytes, uint64_t text_len,
+    const StrokeInst *strokes, uint32_t stroke_count,
+    const ImageInst *images, uint32_t image_count,
+    const ClipRect *clips, uint32_t clip_count,
+    float sidebar_w_pt,
+    uint64_t flags
+);
+bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
+uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
+void     ui_gpu_release_image(UiGpu *g, uint32_t image);
+bool     ui_gpu_upload_external_pixels(
+    UiGpu *g, uint32_t slot,
+    const uint8_t *pixels, uint64_t pixels_len,
+    uint32_t w, uint32_t h, uint32_t row_bytes, uint32_t order
+);
+bool     ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot);
+UiText  *ui_gpu_text(UiGpu *g);
+
+uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap);
+
+bool     ui_gpu_save_png(UiGpu *g, const char *path);
+
+void     ui_gpu_set_shader_ready_cb(UiGpu *g, void (*cb)(void *), void *ctx);
+bool     ui_gpu_reload_shaders_async(UiGpu *g, const uint8_t *hlsl_src, uint64_t len);
+uint64_t ui_gpu_shader_reload_status(UiGpu *g, uint8_t *msg_out, uint64_t msg_cap);
+
+void    *ui_gpu_swapchain(UiGpu *g);
+uint64_t ui_gpu_swapchain_gen(const UiGpu *g);
+
+void    *ui_gpu_frame_latency_handle(const UiGpu *g);
+void     ui_gpu_note_frame_latency_ready(UiGpu *g);
+
+bool     ui_gpu_is_warp(const UiGpu *g);
+uint64_t ui_gpu_device_removed_count(const UiGpu *g);
+uint64_t ui_gpu_recover_backoff_us(const UiGpu *g);
+bool     ui_gpu_recover_device_removed(UiGpu *g);
+
+uint64_t ui_gpu_debug_error_count(const UiGpu *g);
+
+#define UI_CAP_WIN_BASE (       \
+    UI_CAP_TRIS               | \
+    UI_CAP_HOTKEYS            | \
+    UI_CAP_EXTERNAL_TEX       | \
+    UI_CAP_SHADER_RELOAD      | \
+    UI_CAP_UI_SCALE           | \
+    UI_CAP_PANEL_ORIGIN       | \
+    UI_CAP_LAYER_OVERLAY      | \
+    UI_CAP_SCREEN_SHARE_PRIV  | \
+    UI_CAP_A11Y               | \
+    UI_CAP_IME                  \
+)
+
+typedef enum UiWinCursor {
+    UI_WIN_CURSOR_ARROW       = 0,
+    UI_WIN_CURSOR_IBEAM       = 1,
+    UI_WIN_CURSOR_HAND        = 2,
+    UI_WIN_CURSOR_SIZE_WE     = 3,
+    UI_WIN_CURSOR_SIZE_NS     = 4,
+    UI_WIN_CURSOR_WAIT        = 5,
+    UI_WIN_CURSOR_CROSS       = 6,
+    UI_WIN_CURSOR_NOT_ALLOWED = 7
+} UiWinCursor;
+
+void     blood_win_wake_ui(void);
+
+void    *blood_win_hwnd_for_host(uint64_t host);
+
+uint32_t blood_win_set_window_opacity(void *hwnd, float alpha);
+
+#define BLOOD_WIN_TITLEBAR_DEFAULT_HEIGHT_PT 36.0f
+#define BLOOD_WIN_TITLEBAR_CUSTOM_BUTTONS    0x1u
+#define BLOOD_WIN_TITLEBAR_SYSMENU           0x2u
+#define BLOOD_WIN_TITLEBAR_NO_F11            0x4u
+#define BLOOD_WIN_TITLEBAR_MAX_RECTS         256u
+
+uint32_t blood_win_set_titlebar(
+    void *hwnd, float height_pt, uint32_t flags,
+    const float *client_rects_xywh, uint32_t rect_count
+);
+
+uint32_t blood_win_set_window_icon(void *hwnd, const uint8_t *rgba, uint32_t w, uint32_t h);
+
+#define BLOOD_WIN_APPEARANCE_APPS_LIGHT    0x01u
+#define BLOOD_WIN_APPEARANCE_SYSTEM_LIGHT  0x02u
+#define BLOOD_WIN_APPEARANCE_TRANSPARENCY  0x04u
+#define BLOOD_WIN_APPEARANCE_HIGH_CONTRAST 0x08u
+#define BLOOD_WIN_APPEARANCE_REDUCE_MOTION 0x10u
+#define BLOOD_WIN_APPEARANCE_HAS_ACCENT    0x20u
+#define BLOOD_WIN_APPEARANCE_HAS_PALETTE   0x40u
+#define BLOOD_WIN_APPEARANCE_WORDS         10u
+
+uint32_t blood_win_system_appearance(uint32_t *out_words, uint32_t cap);
+
+double   ui_win_wheel_delta_pt(int32_t delta, uint32_t scroll_units, uint32_t page_pt);
+
+uint64_t ui_win_post_wake(uint64_t host);
+
+uint64_t ui_win_set_cursor(uint64_t host, uint32_t cursor);
+
+bool     ui_win_clamp_rect_to_work(
+    int32_t *x, int32_t *y, int32_t *w, int32_t *h,
+    int32_t work_l, int32_t work_t, int32_t work_r, int32_t work_b
+);
+
+typedef struct UiWinMonitor {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+    float   scale;
+} UiWinMonitor;
+
+bool     ui_win_resolve_panel_origin(
+    const UiWinMonitor *mons, size_t mon_count,
+    float x, float y, float w_pt, float h_pt,
+    int32_t *px_out, int32_t *py_out, float *scale_out
+);
+
+int32_t  ui_win_vk_to_key(uint32_t vk);
+
+uint32_t ui_win_repeat_mod(uint64_t lparam_bits);
+
+bool     ui_win_should_accept_char(uint32_t mods, bool is_altgr);
+
+int32_t  ui_win_mapvk_char_to_scalar(uint32_t raw);
+
+uint32_t ui_win_decode_wm_char(uint16_t *pending_high, uint32_t wparam);
+
+typedef enum UiWinSpaceAction {
+    UI_WIN_SPACE_PASS           = 0,
+    UI_WIN_SPACE_SKIP_TRANSLATE = 1,
+    UI_WIN_SPACE_SKIP_DISPATCH  = 2,
+} UiWinSpaceAction;
+UiWinSpaceAction ui_win_classify_space_key(uint32_t mods, bool altgr, bool kbd_ok, int rc, const uint16_t *wbuf, int wbuf_len);
+
+bool     ui_win_clipboard_set_utf8(uint64_t host, const uint8_t *utf8, uint64_t len);
+uint64_t ui_win_clipboard_get_utf8(uint64_t host, uint8_t *out, uint64_t out_cap);
+
+uint64_t ui_win_debug_error_count(uint64_t host);
+
+void    *ui_win_a11y_root_for_host(uint64_t host);
+
+void    *ui_win_hwnd_for_host(uint64_t host);
+
+#define UI_WIN_TITLE_CAP 256
+
+void       ui_win_title_to_wide(const char *title_utf8, wchar_t dst[UI_WIN_TITLE_CAP], const wchar_t *fallback);
+
+typedef struct UiWinA11y UiWinA11y;
+
+typedef void (*UiWinA11yActionFn)(void *ctx, uint32_t action, uint64_t node_id);
+
+UiWinA11y *ui_win_a11y_create(const char *title_utf8, UiWinA11yActionFn on_action, void *action_ctx);
+void       ui_win_a11y_set_hwnd(UiWinA11y *a, void *hwnd);
+void       ui_win_a11y_set_scale(UiWinA11y *a, float dpi_scale, float ui_scale);
+void       ui_win_a11y_set_title(UiWinA11y *a, const char *title_utf8);
+
+bool       ui_win_a11y_update(
+    UiWinA11y *a,
+    const UiA11yNode *nodes, uint64_t node_count,
+    const uint64_t *removed, uint64_t removed_count,
+    const uint8_t *text_bytes, uint64_t text_len,
+    uint64_t focus_id, bool focus_changed
+);
+
+bool       ui_win_a11y_announce(UiWinA11y *a, const uint8_t *text, uint64_t text_len, bool polite);
+
+intptr_t   ui_win_a11y_handle_get_object(UiWinA11y *a, void *hwnd, uintptr_t wparam, intptr_t lparam);
+
+void      *ui_win_a11y_create_root_provider(UiWinA11y *a);
+
+void       ui_win_a11y_destroy(UiWinA11y *a);
+
+#ifdef __cplusplus
+}
+#endif

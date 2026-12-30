@@ -1,0 +1,72 @@
+namespace jm.win32
+
+@derive(Copy, Eq)
+pub enum Notice {
+    Open { x: i32, y: i32 }
+    Menu { x: i32, y: i32 }
+    Balloon
+    Key { number: i32 }
+    Look
+}
+
+pub struct Inbox {
+    priv handle: u64
+}
+
+pub fn Inbox.open() -> Inbox needs { Win32Sys } fails { Win32Error } {
+    let handle = Win32Sys.inbox_open()
+    if handle == 0 {
+        fail Win32Error { message: "The notification area could not be used." }
+    }
+    Inbox { handle: handle }
+}
+
+pub fn Inbox.poll(inbox: Inbox) -> Option<Notice> needs { Win32Sys } {
+    let x: i32 = 0
+    let y: i32 = 0
+    let kind = Win32Sys.inbox_poll(inbox.handle, mut x, mut y)
+    match kind {
+        1 => .Some(.Open { x: x, y: y })
+        2 => .Some(.Menu { x: x, y: y })
+        3 => .Some(.Balloon)
+        4 => .Some(.Key { number: x })
+        5 => .Some(.Look)
+        _ => .None
+    }
+}
+
+pub fn Inbox.window(inbox: Inbox) -> u64 needs { Win32Sys } {
+    Win32Sys.inbox_window(inbox.handle)
+}
+
+pub fn Inbox.show_tray(inbox: Inbox) -> bool needs { Win32Sys } {
+    Win32Sys.tray_show(inbox.handle) != 0
+}
+
+pub fn Inbox.hide_tray(inbox: Inbox) needs { Win32Sys } {
+    let _ = Win32Sys.tray_hide(inbox.handle)
+}
+
+pub fn Inbox.tell(inbox: Inbox, title: str, text: str) -> bool needs { Win32Sys } {
+    Win32Sys.tray_tell(inbox.handle, std.bytes.of_str(title), std.bytes.of_str(text)) != 0
+}
+
+pub fn Inbox.take_keys(inbox: Inbox) -> Vec<i32> needs { Win32Sys } {
+    let taken = Win32Sys.keys_take(inbox.handle)
+    let numbers: Vec<i32> = []
+    for i in 0..10 {
+        let number = i.to_i32()
+        if (taken >> number) & 1 == 1 {
+            numbers.push(number)
+        }
+    }
+    numbers
+}
+
+pub fn Inbox.free_keys(inbox: Inbox) needs { Win32Sys } {
+    let _ = Win32Sys.keys_free(inbox.handle)
+}
+
+pub fn Inbox.close(move inbox: Inbox) needs { Win32Sys } {
+    Win32Sys.inbox_close(inbox.handle)
+}

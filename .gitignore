@@ -1,0 +1,9 @@
+publish/
+*.exe
+
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.DotSettings.user

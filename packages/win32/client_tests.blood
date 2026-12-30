@@ -1,0 +1,155 @@
+namespace jm.win32
+
+priv fn main_character() -> jm.core.Character {
+    jm.core.Character { id: "c1", name: "Main Character", membership: .None }
+}
+
+priv fn script(folder: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(folder, "client.cmd")
+    std.sys.Fs.write(path, std.bytes.of_str(body))?
+    path
+}
+
+priv fn ended(client: Client) -> bool needs { Win32Sys } {
+    for _ in 0..300 {
+        let _ = client.watch_and_crashed()
+        if !client.running() {
+            return true
+        }
+        sleep_ms(50)
+    }
+    false
+}
+
+priv fn appeared(path: str) -> bool needs { Win32Sys } {
+    for _ in 0..300 {
+        if file_exists(path) {
+            return true
+        }
+        sleep_ms(50)
+    }
+    false
+}
+
+test "client passes login and arguments" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_client_")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let path = script(tmp.path(), "@echo %JX_SESSION_ID%/%JX_CHARACTER_ID%/%JX_DISPLAY_NAME%/%JX_ACCESS_TOKEN%/%*> \"%~dp0out.txt\"\r\n")?
+            let client = Client.start(path, "--profile=Main --developer-mode", "session-1", main_character())?
+            assert ended(client)
+            let out = std.sys.Fs.read_text(tmp.join("out.txt")?)?
+            assert out.trim() == "session-1/c1/Main Character//--profile=Main --developer-mode"
+            Client.close(move client)
+        }
+    }
+}
+
+test "client stop closes everything it started" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_client_")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let path = script(tmp.path(), "@start \"\" /b ping -n 120 127.0.0.1 > nul\r\n@echo handed over> \"%~dp0handed.txt\"\r\n@exit\r\n")?
+            let client = Client.start(path, "", "session-1", main_character())?
+            assert appeared(tmp.join("handed.txt")?)
+            sleep_ms(500)
+            assert client.running()
+            client.stop()?
+            assert ended(client)
+            assert !client.watch_and_crashed()
+            Client.close(move client)
+            sleep_ms(200)
+        }
+    }
+}
+
+test "client close leaves it running" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_client_")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let path = script(tmp.path(), "@echo started> \"%~dp0started.txt\"\r\n@ping -n 3 127.0.0.1 > nul\r\n@echo finished> \"%~dp0finished.txt\"\r\n")?
+            let client = Client.start(path, "", "session-1", main_character())?
+            assert appeared(tmp.join("started.txt")?)
+            Client.close(move client)
+            assert appeared(tmp.join("finished.txt")?)
+            sleep_ms(300)
+        }
+    }
+}
+
+test "missing client is reported" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_client_")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let path = tmp.join("missing.exe")?
+            let message = try {
+                let client = Client.start(path, "", "session-1", main_character())?
+                Client.close(move client)
+                ""
+            } catch {
+                Win32Error { message } => message
+            }
+            assert message == "The game client was not found."
+        }
+    }
+}
+
+test "a file that is no program is reported" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_client_")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let path = tmp.join("broken.exe")?
+            std.sys.Fs.write(path, std.bytes.of_str("not a program"))?
+            let message = try {
+                let client = Client.start(path, "", "session-1", main_character())?
+                Client.close(move client)
+                ""
+            } catch {
+                Win32Error { message } => message
+            }
+            assert message == "An error occurred trying to start process '$path' with working directory '${tmp.path()}'. The specified executable is not a valid application for this OS platform."
+        }
+    }
+}
+
+test "crashed when the last process failed" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            for code in [0i32, 3] {
+                let tmp = std.r#test.TempDir.with_prefix("jm_client_")?
+                defer std.r#test.TempDir.close(move tmp)?
+                let path = script(tmp.path(), "@ping -n 2 127.0.0.1 > nul\r\n@exit /b $code\r\n")?
+                let client = Client.start(path, "", "session-1", main_character())?
+                assert ended(client)
+                assert client.watch_and_crashed() == (code != 0)
+                Client.close(move client)
+            }
+        }
+    }
+}
+
+test "console client has no game window" {
+    provide { std.sys.Host } {
+        provide { Win32Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("jm_client_")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let path = script(tmp.path(), "@ping -n 120 127.0.0.1 > nul\r\n")?
+            let client = Client.start(path, "", "session-1", main_character())?
+            sleep_ms(300)
+            assert !client.has_window()
+            assert client.locate().is_none()
+            assert !client.move_to(jm.core.Area { left: 0, top: 0, width: 800, height: 600 })
+            assert !client.normalise()
+            client.stop()?
+            assert ended(client)
+            assert !client.watch_and_crashed()
+            Client.close(move client)
+            sleep_ms(200)
+        }
+    }
+}

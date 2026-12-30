@@ -1,0 +1,22 @@
+namespace ui.kit
+
+pub fn segments_of<C: ui.Choice, Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    choice: C,
+    width: f32,
+    theme: ui.tokens.Theme,
+    pick: |C| -> Msg from {},
+) {
+    let n = ui.Choice.count<C>()
+    let selected_ix = ui.Choice.index(choice)
+    segments_shell(mut v, key, n, selected_ix, width, theme) { mut v, item_w =>
+        for i in 0..n {
+            let msg = match ui.Choice.from_index<C>(i) {
+                .Some(c) => pick(c)
+                .None => pick(choice)
+            }
+            segment_item(mut v, ui.Choice.label<C>(i), item_w, i == selected_ix, theme, move msg)
+        }
+    }
+}

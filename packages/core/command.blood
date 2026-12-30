@@ -1,0 +1,128 @@
+namespace jm.core
+
+priv const PLAY_FLAG: str = "--play"
+priv const PLAY_GROUP_FLAG: str = "--play-group"
+priv const MINIMISED_FLAG: str = "--minimised"
+priv const TARGET_LIMIT: u64 = 256
+
+priv fn usable_target(text: str) -> Option<str> {
+    let trimmed = trim_text(text)
+    if trimmed.is_empty() || text_len(trimmed) > TARGET_LIMIT {
+        return .None
+    }
+    for c in trimmed.chars() {
+        if is_control(c) {
+            return .None
+        }
+    }
+    .Some(trimmed)
+}
+
+pub fn command_parse(args: Vec<str>) -> Option<Command> {
+    let n = args.len()
+    if n < 2 {
+        return .None
+    }
+    for pos in 0..(n - 1) {
+        let flag = args[pos]
+        let kind: Option<CommandKind> = if flag == PLAY_FLAG {
+            .Some(.Play)
+        } else if flag == PLAY_GROUP_FLAG {
+            .Some(.PlayGroup)
+        } else {
+            .None
+        }
+        if kind is .Some(k) {
+            if usable_target(args[pos + 1]) is .Some(target) {
+                return .Some(Command { kind: k, target: .Some(target) })
+            }
+        }
+    }
+    .None
+}
+
+pub fn args_has_minimised(args: Vec<str>) -> bool {
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == MINIMISED_FLAG {
+            return true
+        }
+    }
+    false
+}
+
+pub fn command_quote_arg(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(34)
+    let slashes: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 92 {
+            slashes += 1
+        } else {
+            let count = if b == 34 { (slashes * 2) + 1 } else { slashes }
+            for _ in 0..count {
+                out.push_byte(92)
+            }
+            out.push_byte(b)
+            slashes = 0
+        }
+    }
+    for _ in 0..(slashes * 2) {
+        out.push_byte(92)
+    }
+    out.push_byte(34)
+    try { out.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+pub fn command_arguments(cmd: Command) -> str {
+    match cmd.kind {
+        .Play => {
+            let t = cmd.target ?? ""
+            "$PLAY_FLAG ${command_quote_arg(t)}"
+        }
+        .PlayGroup => {
+            let t = cmd.target ?? ""
+            "$PLAY_GROUP_FLAG ${command_quote_arg(t)}"
+        }
+        .Open => ""
+    }
+}
+
+pub fn command_write(cmd: Command) -> str {
+    match cmd.kind {
+        .Open => "Open\n${cmd.target ?? ""}"
+        .Play => "Play\n${cmd.target ?? ""}"
+        .PlayGroup => "PlayGroup\n${cmd.target ?? ""}"
+    }
+}
+
+pub fn command_read(wire: str) -> Option<Command> {
+    let nl: Option<u64> = try { .Some(wire.find("\n")?) } catch { NotFound { .. } => .None }
+    let head = match nl {
+        .Some(idx) => wire[0..idx].clone()
+        .None => wire.clone()
+    }
+    let tail: Option<str> = match nl {
+        .Some(idx) => .Some(wire[(idx + 1)..wire.len()].clone())
+        .None => .None
+    }
+    let kind: CommandKind = if head == "Open" {
+        .Open
+    } else if head == "Play" {
+        .Play
+    } else if head == "PlayGroup" {
+        .PlayGroup
+    } else {
+        return .None
+    }
+    let target: Option<str> = match tail {
+        .Some(t) => usable_target(t)
+        .None => .None
+    }
+    if kind == .Open || target.is_some() {
+        .Some(Command { kind: kind, target: target })
+    } else {
+        .None
+    }
+}

@@ -1,0 +1,329 @@
+namespace jm.core
+
+test "command_parse play and play-group" {
+    assert command_parse(["--play", "Zezima"]) == .Some(Command { kind: .Play, target: .Some("Zezima") })
+    assert command_parse(["--minimised", "--play-group", "  Raids  "]) == .Some(Command { kind: .PlayGroup, target: .Some("Raids") })
+    assert command_parse(["--play"]) == .None
+    assert command_parse(["--play", "   "]) == .None
+    assert command_parse(["--play", "bad\nname"]) == .None
+    assert command_parse(["--play", "bad\tname"]) == .None
+    assert command_parse(["--other", "foo"]) == .None
+
+    let ok_buf = std.bytes.Bytes.new()
+    for _ in 0..256 {
+        ok_buf.push_byte(97)
+    }
+    let ok_str = ok_buf.to_str()?
+    assert command_parse(["--play", ok_str.clone()]) == .Some(Command { kind: .Play, target: .Some(ok_str) })
+
+    let too_long_buf = std.bytes.Bytes.new()
+    for _ in 0..257 {
+        too_long_buf.push_byte(97)
+    }
+    let too_long_str = too_long_buf.to_str()?
+    assert command_parse(["--play", too_long_str]) == .None
+}
+
+test "args_has_minimised detects flags" {
+    assert args_has_minimised(["--minimised"])
+    assert !args_has_minimised(["--play", "Bob", "--hidden"])
+    assert !args_has_minimised(["--play", "Bob"])
+    assert !args_has_minimised([])
+}
+
+test "command_quote_arg Windows C-runtime quoting" {
+    assert command_quote_arg("simple") == "\"simple\""
+    assert command_quote_arg("hello world") == "\"hello world\""
+    assert command_quote_arg("a\"b") == "\"a\\\"b\""
+    assert command_quote_arg("a\\b") == "\"a\\b\""
+    assert command_quote_arg("a\\\"b") == "\"a\\\\\\\"b\""
+    assert command_quote_arg("trail\\") == "\"trail\\\\\""
+    assert command_quote_arg("trail\\\\") == "\"trail\\\\\\\\\""
+    assert command_quote_arg("") == "\"\""
+}
+
+test "command_arguments formats CLI args" {
+    assert command_arguments(Command { kind: .Open, target: .None }) == ""
+    assert command_arguments(Command { kind: .Play, target: .Some("My Char") }) == "--play \"My Char\""
+    assert command_arguments(Command { kind: .PlayGroup, target: .Some("Group \"A\"\\") }) == "--play-group \"Group \\\"A\\\"\\\\\""
+}
+
+test "command_write and command_read round-trip" {
+    let open_cmd = Command { kind: .Open, target: .None }
+    assert command_write(open_cmd) == "Open\n"
+    assert command_read("Open") == .Some(open_cmd.clone())
+    assert command_read("Open\n") == .Some(open_cmd)
+
+    let play_cmd = Command { kind: .Play, target: .Some("Zezima") }
+    assert command_write(play_cmd) == "Play\nZezima"
+    assert command_read("Play\nZezima") == .Some(play_cmd)
+
+    let group_cmd = Command { kind: .PlayGroup, target: .Some("Bossing") }
+    assert command_write(group_cmd) == "PlayGroup\nBossing"
+    assert command_read("PlayGroup\nBossing") == .Some(group_cmd)
+
+    assert command_read("Play") == .None
+    assert command_read("Play\n   ") == .None
+    assert command_read("PlayGroup\n") == .None
+    assert command_read("Unknown\nfoo") == .None
+    assert command_read("Play\nbad\u{0001}ctrl") == .None
+}
+
+test "profiles_parse_json filtering, dedup, and case-insensitive sort" {
+    let json = """
+    {
+      "profiles": [
+        { "name": "zebra" },
+        { "name": "Alpha" },
+        { "name": "alpha" },
+        { "name": "beta" },
+        { "name": "" },
+        { "name": "  padded  " },
+        { "name": "$$dollar" },
+        { "name": "slash\\\\" },
+        { "name": "has\\\"quote" },
+        { "name": "has\\nctrl" },
+        { "name": 123 },
+        { "other": "missing_name" }
+      ]
+    }
+    """
+    let parsed = profiles_parse_json(json)
+    assert parsed == ["Alpha", "beta", "zebra"]
+    assert profiles_parse_json("not json") == []
+    assert profiles_parse_json("{\"profiles\": 42}") == []
+}
+
+test "profiles_read from MemFs" {
+    provide { std.sys.MemFs } {
+        assert profiles_read("/missing/profiles.json") == []
+        std.sys.Fs.make_dir_all("/home/.runelite/profiles2")?
+        std.sys.write_text("/home/.runelite/profiles2/profiles.json", "{\"profiles\":[{\"name\":\"PvM\"},{\"name\":\"skilling\"}]}")?
+        assert profiles_read("/home/.runelite/profiles2/profiles.json") == ["PvM", "skilling"]
+    }
+}
+
+test "profiles_of extracts profile flag" {
+    assert profiles_of(.None) == .None
+    assert profiles_of(.Some("--debug")) == .None
+    assert profiles_of(.Some("--profile=PvM")) == .Some("PvM")
+    assert profiles_of(.Some("--debug --profile PvM --ea")) == .Some("PvM")
+    assert profiles_of(.Some("--profile=\"My Profile\" --ea")) == .Some("My Profile")
+    assert profiles_of(.Some("--profile \"My Profile\"")) == .Some("My Profile")
+    assert profiles_of(.Some("foo--profile=Bar")) == .None
+}
+
+test "profiles_pick updates and clears when matching shared" {
+    assert profiles_pick(.None, .None, "PvM") == .Some("--profile=PvM")
+    assert profiles_pick(.None, .None, "My Profile") == .Some("--profile=\"My Profile\"")
+    assert profiles_pick(.Some("--debug --profile=Old --ea"), .None, "New") == .Some("--profile=New --debug --ea")
+    assert profiles_pick(.None, .Some("--profile=PvM"), "PvM") == .None
+    assert profiles_pick(.Some("--profile=Other"), .Some("--profile=PvM"), "PvM") == .None
+    assert profiles_pick(.None, .Some("--profile=Shared --ea"), "Custom") == .Some("--profile=Custom --ea")
+}
+
+test "playday_add splits at local midnight, caps at 86400s, and prunes >7 days" {
+    let mar1_utc: i64 = 1740787200
+    let days = playday_add([], mar1_utc - 3600, mar1_utc + 5400, 0)
+    assert days == [
+        PlayDay { year: 2025, month: 2, day: 28, seconds: 3600 },
+        PlayDay { year: 2025, month: 3, day: 1, seconds: 5400 },
+    ]
+
+    let tz_days = playday_add([], mar1_utc - 3600, mar1_utc + 5400, 7200)
+    assert tz_days == [
+        PlayDay { year: 2025, month: 3, day: 1, seconds: 9000 },
+    ]
+
+    let existing: Vec<PlayDay> = [PlayDay { year: 2025, month: 3, day: 1, seconds: 80000 }]
+    let capped = playday_add(existing, mar1_utc, mar1_utc + 10000, 0)
+    assert capped == [PlayDay { year: 2025, month: 3, day: 1, seconds: 86400 }]
+
+    let mar7_utc = mar1_utc + 6 * 86400
+    let old_and_new: Vec<PlayDay> = [
+        PlayDay { year: 2025, month: 2, day: 28, seconds: 100 },
+        PlayDay { year: 2025, month: 3, day: 1, seconds: 200 },
+    ]
+    let pruned = playday_add(old_and_new, mar7_utc + 100, mar7_utc + 400, 0)
+    assert pruned == [
+        PlayDay { year: 2025, month: 3, day: 1, seconds: 200 },
+        PlayDay { year: 2025, month: 3, day: 7, seconds: 300 },
+    ]
+}
+
+test "playday_week_seconds with Sunday and Monday week starts" {
+    let days: Vec<PlayDay> = [
+        PlayDay { year: 2025, month: 3, day: 1, seconds: 1000 },
+        PlayDay { year: 2025, month: 3, day: 2, seconds: 200 },
+        PlayDay { year: 2025, month: 3, day: 3, seconds: 300 },
+        PlayDay { year: 2025, month: 3, day: 5, seconds: 500 },
+        PlayDay { year: 2025, month: 3, day: 6, seconds: 900 },
+    ]
+    assert playday_week_seconds(days, 2025, 3, 5, 0) == 1000
+    assert playday_week_seconds(days, 2025, 3, 5, 1) == 800
+}
+
+test "playday_format renders durations" {
+    assert playday_format(0) == .None
+    assert playday_format(59) == .None
+    assert playday_format(60) == .Some("1m")
+    assert playday_format(3599) == .Some("59m")
+    assert playday_format(3600) == .Some("1h")
+    assert playday_format(7200) == .Some("2h")
+    assert playday_format(3660) == .Some("1h 1m")
+    assert playday_format(5400) == .Some("1h 30m")
+}
+
+test "tiles_split grid layout" {
+    let screen = Area { left: 100, top: 50, width: 1920, height: 1080 }
+    assert tiles_split(screen, 0) == []
+    assert tiles_split(screen, 1) == [screen]
+
+    assert tiles_split(screen, 2) == [
+        Area { left: 100, top: 50, width: 960, height: 1080 },
+        Area { left: 1060, top: 50, width: 960, height: 1080 },
+    ]
+
+    assert tiles_split(screen, 3) == [
+        Area { left: 100, top: 50, width: 960, height: 540 },
+        Area { left: 1060, top: 50, width: 960, height: 540 },
+        Area { left: 100, top: 590, width: 960, height: 540 },
+    ]
+}
+
+test "tiles_lay distributes across multiple screens" {
+    let s1 = Area { left: 0, top: 0, width: 1000, height: 1000 }
+    let s2 = Area { left: 1000, top: 0, width: 1000, height: 1000 }
+    let laid = tiles_lay(3, [s1, s2])
+    assert laid == [
+        Area { left: 0, top: 0, width: 500, height: 1000 },
+        Area { left: 500, top: 0, width: 500, height: 1000 },
+        Area { left: 1000, top: 0, width: 1000, height: 1000 },
+    ]
+    assert tiles_lay(0, [s1]) == []
+    assert tiles_lay(2, []) == []
+}
+
+test "hiscores_parse_json combat formula and missing skills" {
+    let maxed_json = """
+    {
+      "skills": [
+        { "name": "Overall", "rank": 1, "level": 2277 },
+        { "name": "Attack", "rank": 1, "level": 99 },
+        { "name": "Defence", "rank": 1, "level": 99 },
+        { "name": "Strength", "rank": 1, "level": 99 },
+        { "name": "Hitpoints", "rank": 1, "level": 99 },
+        { "name": "Ranged", "rank": 1, "level": 99 },
+        { "name": "Prayer", "rank": 1, "level": 99 },
+        { "name": "Magic", "rank": 1, "level": 99 }
+      ]
+    }
+    """
+    assert hiscores_parse_json(maxed_json) == .Some(Levels { total: 2277, combat: .Some(126) })
+
+    let starter_json = """
+    {
+      "skills": [
+        { "name": "Overall", "rank": 100, "level": 32 },
+        { "name": "Attack", "rank": 100, "level": 1 },
+        { "name": "Defence", "rank": 100, "level": 1 },
+        { "name": "Strength", "rank": 100, "level": 1 },
+        { "name": "Hitpoints", "rank": 100, "level": 10 },
+        { "name": "Ranged", "rank": 100, "level": 1 },
+        { "name": "Prayer", "rank": 100, "level": 1 },
+        { "name": "Magic", "rank": 100, "level": 1 }
+      ]
+    }
+    """
+    assert hiscores_parse_json(starter_json) == .Some(Levels { total: 32, combat: .Some(3) })
+
+    let unranked_json = """
+    {
+      "skills": [
+        { "name": "Overall", "rank": 500, "level": 1500 },
+        { "name": "Attack", "rank": -1, "level": 1 }
+      ]
+    }
+    """
+    assert hiscores_parse_json(unranked_json) == .Some(Levels { total: 1500, combat: .None })
+
+    assert hiscores_parse_json("{\"skills\":[]}") == .None
+    assert hiscores_parse_json("not json") == .None
+}
+
+test "Levels.format with comma separator" {
+    assert Levels.format(Levels { total: 2277, combat: .Some(126) }) == "Combat 126 · Total 2,277"
+    assert Levels.format(Levels { total: 2277, combat: .None }) == "Total 2,277"
+    assert Levels.format(Levels { total: 500, combat: .Some(42) }) == "Combat 42 · Total 500"
+    assert Levels.format(Levels { total: 1000000, combat: .None }) == "Total 1,000,000"
+}
+
+test "release_parse_json version comparison and URL validation" {
+    let newer = "{\"tag_name\":\"v1.2.3\",\"html_url\":\"https://github.com/kolief/JagexManager/releases/tag/v1.2.3\"}"
+    assert release_parse_json(newer, 1, 2, 2) == .Some(Release {
+        major: 1
+        minor: 2
+        patch: 3
+        page: "https://github.com/kolief/JagexManager/releases/tag/v1.2.3"
+    })
+    assert release_parse_json(newer, 1, 1, 99) == .Some(Release {
+        major: 1
+        minor: 2
+        patch: 3
+        page: "https://github.com/kolief/JagexManager/releases/tag/v1.2.3"
+    })
+    assert release_parse_json(newer, 1, 2, 3) == .None
+    assert release_parse_json(newer, 1, 2, 4) == .None
+    assert release_parse_json(newer, 2, 0, 0) == .None
+
+    assert release_parse_json("{\"tag_name\":\"1.2.3\",\"html_url\":\"https://github.com/kolief/JagexManager/releases/tag/v1.2.3\"}", 0, 0, 0) == .None
+    assert release_parse_json("{\"tag_name\":\"v1.2.3-beta\",\"html_url\":\"https://github.com/kolief/JagexManager/releases/tag/v1.2.3\"}", 0, 0, 0) == .None
+    assert release_parse_json("{\"tag_name\":\"v1234567.0.0\",\"html_url\":\"https://github.com/kolief/JagexManager/releases/tag/v1.2.3\"}", 0, 0, 0) == .None
+
+    assert release_parse_json("{\"tag_name\":\"v2.0.0\",\"html_url\":\"http://github.com/kolief/JagexManager/releases/tag/v2.0.0\"}", 1, 0, 0) == .None
+    assert release_parse_json("{\"tag_name\":\"v2.0.0\",\"html_url\":\"https://evil.com/kolief/JagexManager/releases/tag/v2.0.0\"}", 1, 0, 0) == .None
+    assert release_parse_json("{\"tag_name\":\"v2.0.0\",\"html_url\":\"https://github.com/kolief/JagexManager/releases/../../other/repo\"}", 1, 0, 0) == .None
+}
+
+test "gamefont_extract_from_zip in-memory extraction" {
+    let payload: Vec<u8> = [0, 1, 0, 0, 84, 84, 70, 33]
+
+    let arch_stored = zip.Archive.new()
+    arch_stored.put(GAME_FONT_ENTRY, payload.view_of(), .Stored)?
+    let zip_stored = arch_stored.to_bytes()
+    assert gamefont_extract_from_zip(zip_stored.view_of()) == .Some(payload.clone())
+
+    let arch_deflated = zip.Archive.new()
+    arch_deflated.put("other/file.txt", [65, 66, 67], .Stored)?
+    arch_deflated.put(GAME_FONT_ENTRY, payload.view_of(), .Deflated)?
+    let zip_deflated = arch_deflated.to_bytes()
+    assert gamefont_extract_from_zip(zip_deflated.view_of()) == .Some(payload)
+
+    let arch_missing = zip.Archive.new()
+    arch_missing.put("other/file.txt", [1, 2, 3], .Stored)?
+    assert gamefont_extract_from_zip(arch_missing.to_bytes().view_of()) == .None
+
+    assert gamefont_extract_from_zip([1, 2, 3, 4]) == .None
+}
+
+test "gamefont_sync with MemFs" {
+    let payload: Vec<u8> = [10, 20, 30, 40, 50]
+    let arch = zip.Archive.new()
+    arch.put(GAME_FONT_ENTRY, payload.view_of(), .Deflated)?
+    let jar_bytes = arch.to_bytes()
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo")?
+        assert !gamefont_sync(true, "/repo", "/out/fonts/runescape.ttf")
+
+        std.sys.Fs.write("/repo/client-1.10.0.jar", jar_bytes)?
+        assert gamefont_sync(true, "/repo", "/out/fonts/runescape.ttf")
+        assert std.sys.Fs.exists("/out/fonts/runescape.ttf")?
+        assert std.sys.Fs.read("/out/fonts/runescape.ttf")? == payload
+
+        assert gamefont_sync(true, "/repo", "/out/fonts/runescape.ttf")
+
+        assert !gamefont_sync(false, "/repo", "/out/fonts/runescape.ttf")
+        assert !std.sys.Fs.exists("/out/fonts/runescape.ttf")?
+    }
+}

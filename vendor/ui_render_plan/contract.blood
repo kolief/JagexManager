@@ -1,0 +1,77 @@
+namespace ui.render_plan
+
+@derive(Copy, Eq)
+pub struct PassId { index: u32 }
+
+@derive(Copy, Eq)
+pub enum Pass {
+    Color
+    Atlas
+    Depth { samples: u32 }
+    Scene { depth: PassId, samples: u32 }
+    Resolve { scene: PassId }
+    Backdrop { color: PassId }
+    Glass { color: PassId, backdrop: PassId }
+    Glyphs { color: PassId, atlas: PassId }
+    External { color: PassId, texture: gpu.ResourceId }
+    Composite { color: PassId, source: PassId }
+    Present { color: PassId }
+}
+
+pub struct RenderPlan { device_gen: u64, passes: Vec<Pass> }
+
+@derive(Copy, Eq)
+pub enum PlanError {
+    MissingPass
+    Feedback
+    ForwardRead
+    BadBackdrop
+    BadAtlas
+    DepthMismatch
+    Unresolved
+    BadPresent
+    StaleTexture
+    Capacity
+}
+
+pub struct LeaseTracker {
+    priv state: gpu.LeaseTracker
+    priv scratch: Vec<gpu.ResourceId>
+    priv use_cap: u64
+}
+
+pub fn LeaseTracker.new(textures: u64, flights: u64, uses: u64) -> LeaseTracker {
+    let state = gpu.LeaseTracker.new(std.sync.next_unique_id(), textures, flights, uses)
+    LeaseTracker {
+        state
+        scratch: Vec.with_capacity<gpu.ResourceId>(uses)
+        use_cap: uses
+    }
+}
+
+pub fn LeaseTracker.bind(
+    mut t: LeaseTracker,
+    slot: u32,
+    device_gen: u64,
+) -> Option<gpu.ResourceId> {
+    t.state.bind(slot, device_gen)
+}
+
+pub fn LeaseTracker.retire(mut t: LeaseTracker, texture: gpu.ResourceId) -> bool {
+    t.state.retire(texture)
+}
+
+pub fn LeaseTracker.reclaim(mut t: LeaseTracker) -> Option<gpu.ResourceId> {
+    t.state.reclaim()
+}
+
+pub fn validate(plan: RenderPlan, t: LeaseTracker) fails { PlanError } {
+    validate_passes(plan.passes, plan.device_gen, t.state)?
+}
+
+pub fn submit(mut t: LeaseTracker, plan: RenderPlan) -> gpu.Fence fails { PlanError } {
+    validate(plan, t)?
+    record_submission(mut t.state, mut t.scratch, t.use_cap, plan.passes, plan.device_gen)?
+}
+
+pub fn complete(mut t: LeaseTracker, fence: gpu.Fence) -> bool { t.state.complete(fence) }

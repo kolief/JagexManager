@@ -1,0 +1,333 @@
+namespace jm.app
+
+priv const PLAY: str = "\u{E768}"
+priv const DOWN: str = "\u{E70D}"
+priv const ENDED: str = "Session ended. Sign in again to play."
+priv const FIRST_VIEW: f32 = 800.0
+
+pub fn draw_accounts(p: Page, w: f32, mut f: Flow, mut v: ui.View<Msg>) {
+    let l = p.look
+    if !p.any {
+        draw_empty(l, w - 40.0, mut v)
+        return
+    }
+    if p.searchable {
+        v.row("search", ui.Box { w: .Fill, h: .Hug, pad: inset(20.0, 0.0, 20.0, 12.0) }) { mut v =>
+            field("box", .Search, "Search characters", "Search characters", p.search, w - 40.0, p.focus, l, mut v)
+        }
+        tip("Ctrl+F", l, mut v)
+        f.y += 44.0
+    }
+    let base = f.y
+    pane(p, "accounts", mut v) { mut v =>
+        if !p.groups.is_empty() {
+            card("groups", l, ui.Insets.all(1.0), mut v) { mut v =>
+                f.y += 1.0
+                let top = f.take(12.0)
+                v.col("head", ui.Box { w: .Fill, h: .Hug, pad: inset(16.0, top, 12.0, 0.0) }) { mut v => say("title", "Groups", l, .Name, l.text, w - 70.0, mut f, mut v) }
+                f.gap("title-gap", 12.0, mut v)
+                for i in 0..p.groups.len() {
+                    draw_group(p.groups[i], l, w - 42.0, mut f, mut v)
+                }
+                f.y += 1.0
+            }
+            f.gap("groups-gap", 12.0, mut v)
+        }
+        if p.lost is .Some(text) {
+            v.row("lost", ui.Box { w: .Fill, h: .Hug, pad: inset(0.0, f.take(24.0), 0.0, 24.0) }) { mut v =>
+                wrapped("text", text, l, l.quiet, w - 40.0, true, mut f, mut v)
+                v.describe_live_polite()
+            }
+            f.y += 24.0
+        }
+        draw_cards(p, w - 42.0, f.y - base, mut f, mut v)
+    }
+}
+
+priv fn draw_cards(p: Page, w: f32, from: f32, mut f: Flow, mut v: ui.View<Msg>) {
+    let view = if p.scroll.view > 0.0 { p.scroll.view } else { FIRST_VIEW }
+    let top = f.y - from + p.scroll.at - view / 2.0
+    let bottom = top + view * 2.0
+    let count = p.cards.len()
+    let kept: Option<u64> = .None
+    for i in 0..count {
+        if p.dragged == .Some(p.cards[i].id.clone()) || holds_focus(p.cards[i], p.focus) { kept = .Some(i) }
+    }
+    let skipped: f32 = 0.0
+    for i in 0..count {
+        let c = p.cards[i]
+        let next = Flow { y: f.y }
+        let size = next.take(card_height(c, p, w, mut v))
+        let near = if kept is .Some(k) { i + 1 >= k && i <= k + 1 } else { false }
+        if i == 0 || i + 1 == count || near || (next.y > top && f.y < bottom) {
+            if skipped > 0.0 { v.spacer("skip-${c.id}", fixed(1.0), fixed(skipped)) }
+            skipped = 0.0
+            draw_card(c, p, w, mut f, mut v)
+        } else {
+            skipped += size
+            f = next
+        }
+    }
+}
+
+priv fn holds_focus(c: AccountCard, focus: ui.Id) -> bool {
+    if focus.is_none() { return false }
+    let card = card_id(c.id)
+    let head = card.child("head")
+    for key in ["grip", "again", "refresh", "all", "launcher", "remove"] {
+        if focus == head.child(key) { return true }
+    }
+    if focus == card.child("hidden").child("hold").child("link") { return true }
+    for r in c.rows {
+        let row = card.child("row-${r.id}").child("row")
+        for key in ["play", "more", "show", "stop"] {
+            if focus == row.child(key) { return true }
+        }
+    }
+    false
+}
+
+priv fn sign_in_again(c: AccountCard) -> Press {
+    Press { key: "again", label: "Sign in again", name: "Sign in again for ${c.name}", accent: true }
+}
+
+priv fn head_room(c: AccountCard, p: Page, w: f32, mut v: ui.View<Msg>) -> f32 {
+    let side = if c.expired {
+        press_width(sign_in_again(c), p.look, mut v) + 8.0 + 40.0
+    } else if p.launcher { 160.0 } else { 120.0 }
+    w - 20.0 - 26.0 - side
+}
+
+priv fn head_words(c: AccountCard, l: Look, room: f32, mut v: ui.View<Msg>) -> f32 {
+    let below = if c.expired { lines(ENDED, l.font(.Body), room, mut v).len().to_f32() } else { 1.0 }
+    l.line(.Name) + below * l.line(.Body)
+}
+
+priv fn head_button(c: AccountCard, l: Look) -> f32 { if c.expired { l.line(.Body) + 18.0 } else { 32.0 } }
+
+priv fn row_words(r: CharacterRow, l: Look) -> f32 {
+    let words = l.line(.Body)
+    if r.running || r.detail is .Some(_) { words += l.line(.Body) }
+    if r.stats is .Some(_) { words += l.line(.Small) }
+    if r.note is .Some(_) { words += l.line(.Italic) }
+    words
+}
+
+priv fn card_height(c: AccountCard, p: Page, w: f32, mut v: ui.View<Msg>) -> f32 {
+    let l = p.look
+    let h = 38.0 + std.num.max(head_words(c, l, head_room(c, p, w, mut v), mut v), head_button(c, l))
+    for r in c.rows { h += 17.0 + std.num.max(row_words(r, l), l.line(.Body) + 18.0) }
+    if c.hidden_link is .Some(_) { h += 17.0 + l.line(.Small) }
+    h
+}
+
+priv fn draw_empty(l: Look, w: f32, mut v: ui.View<Msg>) {
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: inset(20.0, 0.0, 20.0, 20.0) }) { mut v =>
+        icon("icon", "\u{E77B}", 40.0, l.faint, mut v)
+        v.spacer("gap", fixed(1.0), fixed(12.0))
+        line("title", "No accounts yet", l, .Name, l.text, mut v)
+        v.spacer("gap2", fixed(1.0), fixed(4.0))
+        wrapped("text", "Add your Jagex account and each of its characters gets a Play button.", l, l.quiet, w, true, mut Flow { y: 0.0 }, mut v)
+    }
+}
+
+priv fn draw_group(g: GroupRow, l: Look, w: f32, mut f: Flow, mut v: ui.View<Msg>) {
+    f.y += 1.0
+    let top = f.take(8.0)
+    let tall = std.num.max(l.line(.Body) * 2.0, l.line(.Body) + 18.0)
+    let spot = f.spot(tall, l.line(.Body) + 18.0)
+    let words = f.within(tall, l.line(.Body) * 2.0)
+    let lead = std.f32.round(words.y) - std.f32.round(f.y)
+    let inner = f.take(tall)
+    let play = Press { key: "play", icon: PLAY, label: "Play", name: "Play group ${g.name}", accent: true, min_w: 64.0, spot }
+    let more = Press { key: "more", icon: DOWN, name: "Options for ${g.name}", tip: "Group options", spot }
+    let side = press_width(play, l, mut v) + 4.0 + press_width(more, l, mut v)
+    let room = w - 28.0 - side
+    v.col("group-${g.name}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        edge(l, mut v)
+        v.row("row", ui.Box { w: .Fill, h: .Hug, pad: inset(16.0, top, 12.0, f.take(8.0)) }) { mut v =>
+            v.col("text", ui.Box { w: fixed(room), h: fixed(inner), pad: inset(0.0, lead, 0.0, 0.0) }) { mut v =>
+                say("name", g.name, l, .Body, l.text, room, mut words, mut v)
+                say("detail", g.detail, l, .Body, l.quiet, room, mut words, mut v)
+            }
+            press(play, l, .PlayGroup(g.name.clone()), mut v)
+            v.spacer("gap", fixed(4.0), fixed(1.0))
+            press(more, l, .OfferGroupOptions { name: g.name.clone(), spot: press_id("more", v) }, mut v)
+        }
+        v.on_right_click(.OfferGroup(g.name.clone()))
+    }
+}
+
+pub fn list_id() -> ui.Id { ui.key("root").child("body").child("pane").child("accounts").child("list") }
+
+pub fn card_id(id: str) -> ui.Id { list_id().child("card-$id") }
+
+pub fn grip_id(id: str) -> ui.Id { card_id(id).child("head").child("grip") }
+
+priv fn grip(c: AccountCard, l: Look, drop: f32, mut v: ui.View<Msg>) {
+    let id = v.scope_id().child("grip")
+    let dot = v.style(ui.Style.plain().with_bg(if v.hover_within(id) { l.text } else { l.grip }))
+    v.col("grip", ui.Box { w: fixed(26.0), h: fixed(31.0 + drop), gap: 2.0, pad: inset(9.0, 9.0 + drop, 8.0, 8.0) }) { mut v =>
+        for r in 0..3u64 {
+            v.row_ix(r, ui.Box { w: .Hug, h: fixed(3.0), gap: 2.0 }) { mut v =>
+                v.rect("a", ui.Box { w: fixed(3.0), h: fixed(3.0), style: dot })
+                v.rect("b", ui.Box { w: fixed(3.0), h: fixed(3.0), style: dot })
+            }
+        }
+    }
+    v.on_key(.Up, ui.Mods {}, .Nudge { id: c.id.clone(), step: -1 })
+    v.on_key(.Down, ui.Mods {}, .Nudge { id: c.id.clone(), step: 1 })
+    v.describe_label("Reorder ${c.name}")
+    v.on_drag { e => .Some(.Drag { id: c.id.clone(), kind: e.kind, y: e.y }) }
+    tip("Drag, or press Up or Down, to reorder", l, mut v)
+}
+
+priv fn draw_card(c: AccountCard, p: Page, w: f32, mut f: Flow, mut v: ui.View<Msg>) {
+    let l = p.look
+    card("card-${c.id}", l, ui.Insets.all(1.0), mut v) { mut v =>
+        f.y += 1.0
+        let room = head_room(c, p, w, mut v)
+        let h = head_button(c, l)
+        let words = head_words(c, l, room, mut v)
+        let tall = std.num.max(words, h)
+        let top = f.take(12.0)
+        let hold = f.spot(tall, 31.0).drop
+        let spot = f.spot(tall, h)
+        let text = f.within(tall, words)
+        let lead = std.f32.round(text.y) - std.f32.round(f.y)
+        let inner = f.take(tall)
+        v.row("head", ui.Box { w: .Fill, h: .Hug, pad: inset(8.0, top, 12.0, f.take(12.0)) }) { mut v =>
+            grip(c, l, hold, mut v)
+            v.col("text", ui.Box { w: fixed(room), h: fixed(inner), pad: inset(0.0, lead, 0.0, 0.0) }) { mut v =>
+                say("name", c.name, l, .Name, l.text, room, mut text, mut v)
+                if c.expired {
+                    wrapped("ended", ENDED, l, l.danger, room, false, mut text, mut v)
+                } else {
+                    say("summary", c.summary, l, .Body, l.quiet, room, mut text, mut v)
+                }
+            }
+            v.spacer("gap", fixed(8.0), fixed(1.0))
+            if c.expired {
+                press(Press { spot, ..sign_in_again(c) }, l, .SignIn, mut v)
+            } else {
+                press(Press { key: "refresh", icon: "\u{E72C}", icon_size: 14.0, spot, name: "Check ${c.name} for new characters", tip: "Check for new characters" }, l, .Refresh(c.id.clone()), mut v)
+                v.spacer("gap2", fixed(8.0), fixed(1.0))
+                press(Press { key: "all", icon: PLAY, icon_size: 14.0, spot, name: "Play all shown characters on ${c.name}", tip: "Play all shown characters" }, l, .PlayAll(c.id.clone()), mut v)
+                if p.launcher {
+                    v.spacer("gap3", fixed(8.0), fixed(1.0))
+                    press(Press { key: "launcher", icon: "\u{E8A7}", icon_size: 14.0, spot, name: "Open ${c.name} in the Jagex Launcher", tip: "Open in the Jagex Launcher" }, l, .OpenLauncher(c.id.clone()), mut v)
+                }
+            }
+            v.spacer("gap4", fixed(8.0), fixed(1.0))
+            press(Press { key: "remove", icon: "\u{E74D}", icon_size: 14.0, spot, name: "Remove ${c.name}", tip: "Remove account" }, l, .Remove(c.id.clone()), mut v)
+        }
+        for r in c.rows {
+            draw_character(r, l, w, mut f, mut v)
+        }
+        if c.hidden_link is .Some(text) {
+            edge(l, mut v)
+            f.y += 1.0
+            let top = f.take(8.0)
+            let slip = f.slip()
+            let inner = f.take(l.line(.Small))
+            v.row("hidden", ui.Box { w: .Fill, h: .Hug, pad: inset(16.0, top, 12.0, f.take(8.0)) }) { mut v =>
+                v.row("hold", ui.Box { w: .Hug, h: fixed(inner) }) { mut v =>
+                    link("link", text, l, .Small, .ToggleShowHidden(c.id.clone()), mut v, slip)
+                }
+            }
+        }
+        f.y += 1.0
+    }
+    f.gap("gap-${c.id}", 12.0, mut v)
+}
+
+priv fn badge(r: CharacterRow, text: str, l: Look, spot: Spot, mut v: ui.View<Msg>) {
+    let ink = if r.member { l.text } else { l.quiet }
+    let st = v.style(ui.Style.plain().with_bg(if r.member { l.badge } else { l.badge_quiet }).with_radius(3.0))
+    let font = l.font(.Badge)
+    let size = std.f32.ceil(v.measure_text(text, font))
+    v.col("badge", ui.Box { w: .Hug, h: .Hug, pad: inset(0.0, spot.drop, 0.0, 0.0) }) { mut v =>
+        v.stack("box", ui.Box { w: fixed(size + 10.0), h: fixed(spot.h), style: st }) { mut v =>
+            v.row("one", ui.Box { w: .Fill, h: .Fill, pad: inset(5.0, 1.0, 0.0, 0.0) }) { mut v => line("text", text, l, .Badge, ink, mut v, spot.slip) }
+            if !l.game {
+                v.row("two", ui.Box { w: .Fill, h: .Fill, pad: inset(5.5, 1.0, 0.0, 0.0) }) { mut v => line("text", text, l, .Badge, ink, mut v, spot.slip) }
+                v.decorative()
+            }
+        }
+    }
+    if !r.membership_note.is_empty() {
+        tip(r.membership_note, l, mut v)
+    }
+}
+
+priv fn draw_character(r: CharacterRow, l: Look, w: f32, mut f: Flow, mut v: ui.View<Msg>) {
+    let button = l.line(.Body) + 18.0
+    let words = row_words(r, l)
+    let tall = std.num.max(words, button)
+    f.y += 1.0
+    let top = f.take(8.0)
+    let spot = f.spot(tall, button)
+    let text = f.within(tall, words)
+    let lead = std.f32.round(text.y) - std.f32.round(f.y)
+    let mark = text.spot(l.line(.Body), l.line(.Badge) + 2.0)
+    let left = text.spot(l.line(.Body), l.line(.Small))
+    let inner = f.take(tall)
+    let play = Press { key: "play", icon: PLAY, label: "Play", name: "Play ${r.name}", accent: true, ready: r.ready, min_w: 64.0, spot }
+    let more = Press { key: "more", icon: DOWN, name: "Choose a client for ${r.name}", tip: "Choose a client", ready: r.ready, spot }
+    let show = Press { key: "show", icon: "\u{E7C4}", name: "Show the game window for ${r.name}", tip: "Show the game window", spot }
+    let stop = Press { key: "stop", icon: "\u{E71A}", label: "Stop", name: "Stop ${r.name}", min_w: 64.0, spot }
+    let side = 4.0 + if r.running {
+        press_width(show, l, mut v) + press_width(stop, l, mut v)
+    } else {
+        press_width(play, l, mut v) + press_width(more, l, mut v)
+    }
+    let room = w - 28.0 - 20.0 - side
+    let dot = v.style(ui.Style.plain().with_bg(if r.running { l.success } else { l.strong }).with_radius(4.0))
+    let faded = v.style(ui.Style.plain().with_opacity(if r.hidden { 0.6 } else { 1.0 }))
+    v.col("row-${r.id}", ui.Box { w: .Fill, h: .Hug, style: faded }) { mut v =>
+        edge(l, mut v)
+        v.row("row", ui.Box { w: .Fill, h: .Hug, pad: inset(16.0, top, 12.0, f.take(8.0)) }) { mut v =>
+            v.col("mark", ui.Box { w: fixed(8.0), h: fixed(inner), justify: .Center }) { mut v =>
+                v.rect("dot", ui.Box { w: fixed(8.0), h: fixed(8.0), style: dot })
+            }
+            v.spacer("dot-gap", fixed(12.0), fixed(1.0))
+            v.col("text", ui.Box { w: fixed(room), h: fixed(inner), pad: inset(0.0, lead, 0.0, 0.0) }) { mut v =>
+                let slip = text.slip()
+                v.row("top", ui.Box { w: fixed(room), h: fixed(text.take(l.line(.Body))) }) { mut v =>
+                    line("name", r.name, l, .Body, l.text, mut v, slip)
+                    if r.membership is .Some(label) {
+                        v.spacer("gap", fixed(8.0), fixed(1.0))
+                        badge(r, label, l, mark, mut v)
+                    }
+                    if r.left is .Some(label) {
+                        v.spacer("gap2", fixed(6.0), fixed(1.0))
+                        v.col("left", ui.Box { w: .Hug, h: .Hug, pad: inset(0.0, left.drop, 0.0, 0.0) }) { mut v =>
+                            line("text", label, l, .Small, if r.lapsing { l.caution } else { l.quiet }, mut v, left.slip)
+                        }
+                    }
+                }
+                if r.running {
+                    say("running", "Running", l, .Body, l.success, room, mut text, mut v)
+                } else if r.detail is .Some(label) {
+                    say("detail", label, l, .Body, l.quiet, room, mut text, mut v)
+                }
+                if r.stats is .Some(label) {
+                    say("stats", label, l, .Small, l.quiet, room, mut text, mut v)
+                }
+                if r.note is .Some(label) {
+                    say("note", label, l, .Italic, l.quiet, room, mut text, mut v)
+                }
+            }
+            if r.running {
+                press(show, l, .Focus(r.id.clone()), mut v)
+                v.spacer("gap", fixed(4.0), fixed(1.0))
+                press(stop, l, .Stop(r.id.clone()), mut v)
+            } else {
+                press(play, l, .Play(r.id.clone()), mut v)
+                v.spacer("gap", fixed(4.0), fixed(1.0))
+                press(more, l, .OfferClients { id: r.id.clone(), spot: press_id("more", v) }, mut v)
+            }
+        }
+        v.on_right_click(.OfferCharacter(r.id.clone()))
+    }
+}

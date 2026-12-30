@@ -1,0 +1,229 @@
+namespace ui.app
+
+@derive(Copy)
+struct WinDecl<WinId> {
+    id: WinId
+    title_off: u64
+    title_len: u64
+    spec: ui.app.WindowSpec
+    close_msg: Option<u64> = .None
+    has_change: bool = false
+}
+
+@derive(Copy, Eq)
+struct EveryDecl {
+    name_off: u64
+    name_len: u64
+    interval_ns: u64
+    msg_idx: u64
+}
+
+@derive(Copy, Eq)
+struct AtDecl {
+    name_off: u64
+    name_len: u64
+    deadline_ns: u64
+    msg_idx: u64
+}
+
+@derive(Copy, Eq)
+struct FdDecl {
+    fd: i32
+    msg_idx: u64
+}
+
+@derive(Copy, Eq)
+enum ShellProbe<WinId> {
+    None
+    Change { id: WinId, info: ui.WindowInfo }
+}
+
+pub struct Shell<WinId, Msg> {
+    items: Vec<WinDecl<WinId>> = []
+    title_bytes: Vec<u8> = []
+    name_bytes: Vec<u8> = []
+    msgs: Vec<Msg> = []
+    quit_msg: Option<u64> = .None
+    everies: Vec<EveryDecl> = []
+    ats: Vec<AtDecl> = []
+    fds: Vec<FdDecl> = []
+    hint: ui.Wakeup = .Idle
+    priv last_win: Option<u64> = .None
+    priv probe: ShellProbe<WinId> = .None
+    priv probe_win: Option<WinId> = .None
+    priv probe_reply: Option<Msg> = .None
+}
+
+pub fn Shell.new<WinId, Msg>() -> ui.app.Shell<WinId, Msg> { ui.app.Shell<WinId, Msg> {} }
+
+pub fn Shell.clear<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
+    sh.items.clear()
+    sh.title_bytes.clear()
+    sh.name_bytes.clear()
+    sh.msgs.clear()
+    sh.quit_msg = .None
+    sh.everies.clear()
+    sh.ats.clear()
+    sh.fds.clear()
+    sh.hint = .Idle
+    sh.last_win = .None
+    sh.probe = .None
+    sh.probe_win = .None
+    sh.probe_reply = .None
+}
+
+pub fn Shell.len<WinId, Msg>(sh: ui.app.Shell<WinId, Msg>) -> u64 { sh.items.len() }
+
+pub fn Shell.title_cap<WinId, Msg>(sh: ui.app.Shell<WinId, Msg>) -> u64 { sh.title_bytes.cap() }
+
+pub fn Shell.wakeup<WinId, Msg>(sh: ui.app.Shell<WinId, Msg>) -> ui.Wakeup { sh.hint }
+
+pub fn Shell.fd_len<WinId, Msg>(sh: ui.app.Shell<WinId, Msg>) -> u64 { sh.fds.len() }
+
+pub fn Shell.begin_change_probe<WinId: std.Copy, Msg>(mut sh: ui.app.Shell<WinId, Msg>, id: WinId, info: ui.WindowInfo) {
+    sh.probe = .Change { id, info }
+    sh.probe_win = .None
+    sh.probe_reply = .None
+}
+
+pub fn Shell.finish_probe<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) -> Option<Msg> {
+    sh.probe = .None
+    sh.probe_win = .None
+    let out = move sh.probe_reply
+    sh.probe_reply = .None
+    out
+}
+
+priv fn push_str_bytes(mut dst: Vec<u8>, s: str) -> (u64, u64) {
+    let off = dst.len()
+    dst.push_bytes(s)
+    (off, s.len())
+}
+
+priv fn push_msg<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, move msg: Msg) -> u64 {
+    let idx = sh.msgs.len()
+    sh.msgs.push(move msg)
+    idx
+}
+
+pub fn Shell.window_with<WinId: std.Copy + std.Eq, Msg>(mut sh: ui.app.Shell<WinId, Msg>, id: WinId, title: str, spec: ui.app.WindowSpec) {
+    if sh.probe is .Change { id: pid, .. } {
+        sh.probe_win = .Some(id)
+        if id == pid { sh.probe_reply = .None }
+        return
+    }
+    if !(sh.probe is .None) {
+        sh.probe_win = .Some(id)
+        return
+    }
+    let (off, n) = push_str_bytes(mut sh.title_bytes, title)
+    let j: u64 = 0u64
+    while j < sh.items.len() {
+        if sh.items[j].id == id {
+            sh.items[j].title_off = off
+            sh.items[j].title_len = n
+            sh.items[j].spec = spec
+            sh.items[j].close_msg = .None
+            sh.items[j].has_change = false
+            sh.last_win = .Some(j)
+            return
+        }
+        j += 1u64
+    }
+    sh.items.push(WinDecl<WinId> { id, title_off: off, title_len: n, spec })
+    sh.last_win = .Some(sh.items.len() - 1u64)
+}
+
+pub fn Shell.window<WinId: std.Copy + std.Eq, Msg>(mut sh: ui.app.Shell<WinId, Msg>, id: WinId, title: str, w: f32, h: f32) {
+    sh.window_with(id, title, ui.app.WindowSpec.standard(w, h))
+}
+
+pub fn Shell.on_close<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, move msg: Msg) {
+    if !(sh.probe is .None) { return }
+    if sh.last_win is .Some(ix) && ix < sh.items.len() {
+        let m = push_msg(mut sh, move msg)
+        sh.items[ix].close_msg = .Some(m)
+    }
+}
+
+pub fn Shell.on_change<WinId: std.Eq, Msg>(mut sh: ui.app.Shell<WinId, Msg>, send: |ui.WindowInfo| -> Msg) {
+    if sh.probe is .Change { id, info } {
+        if sh.probe_win is .Some(wid) && wid == id {
+            sh.probe_reply = .Some(send(info))
+        }
+        return
+    }
+    if !(sh.probe is .None) { return }
+    if sh.last_win is .Some(ix) && ix < sh.items.len() {
+        sh.items[ix].has_change = true
+    }
+}
+
+pub fn Shell.on_quit<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, move msg: Msg) {
+    if !(sh.probe is .None) { return }
+    let m = push_msg(mut sh, move msg)
+    sh.quit_msg = .Some(m)
+}
+
+pub fn Shell.every<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, name: str, duration: std.time.Duration, move msg: Msg) {
+    if !(sh.probe is .None) { return }
+    let interval_ns: u64 = if duration.ns <= 1i64 { 1u64 } else { duration.ns.to_u64() }
+    let m = push_msg(mut sh, move msg)
+    let j: u64 = 0u64
+    while j < sh.everies.len() {
+        let d = sh.everies[j]
+        if std.bytes.eq(name, shell_name_slice(sh, d.name_off, d.name_len)) {
+            sh.everies[j].interval_ns = interval_ns
+            sh.everies[j].msg_idx = m
+            return
+        }
+        j += 1u64
+    }
+    let (off, n) = push_str_bytes(mut sh.name_bytes, name)
+    sh.everies.push(EveryDecl { name_off: off, name_len: n, interval_ns, msg_idx: m })
+}
+
+pub fn Shell.at<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, name: str, deadline_ns: u64, move msg: Msg) {
+    if !(sh.probe is .None) { return }
+    let m = push_msg(mut sh, move msg)
+    let j: u64 = 0u64
+    while j < sh.ats.len() {
+        let d = sh.ats[j]
+        if std.bytes.eq(name, shell_name_slice(sh, d.name_off, d.name_len)) {
+            sh.ats[j].deadline_ns = deadline_ns
+            sh.ats[j].msg_idx = m
+            return
+        }
+        j += 1u64
+    }
+    let (off, n) = push_str_bytes(mut sh.name_bytes, name)
+    sh.ats.push(AtDecl { name_off: off, name_len: n, deadline_ns, msg_idx: m })
+}
+
+pub fn Shell.fd<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, fd: i32, move msg: Msg) {
+    if !(sh.probe is .None) { return }
+    let m = push_msg(mut sh, move msg)
+    let j: u64 = 0u64
+    while j < sh.fds.len() {
+        if sh.fds[j].fd == fd {
+            sh.fds[j].msg_idx = m
+            return
+        }
+        j += 1u64
+    }
+    sh.fds.push(FdDecl { fd, msg_idx: m })
+}
+
+pub fn Shell.frame<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
+    if !(sh.probe is .None) { return }
+    sh.hint = .Now
+}
+
+fn shell_title_slice<WinId, Msg>(sh: ui.app.Shell<WinId, Msg>, idx: u64) -> [u8] {
+    let d = sh.items[idx]
+    sh.title_bytes.view_of()[d.title_off .. d.title_off + d.title_len]
+}
+
+fn shell_name_slice<WinId, Msg>(sh: ui.app.Shell<WinId, Msg>, off: u64, len: u64) -> [u8] {
+    sh.name_bytes.view_of()[off .. off + len]
+}

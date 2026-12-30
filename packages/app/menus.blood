@@ -1,0 +1,328 @@
+namespace jm.app
+
+pub fn App.offer_clients(mut a: App, id: str, spot: ui.Id) needs { Host } {
+    let .Some(row) = a.character(id) else { return }
+    let installed = a.settings.installed(a.known)
+    let items: Vec<Item> = []
+    if installed.is_empty() {
+        a.say("No game client was found. Choose one under Settings.")
+    } else {
+        let usual = a.settings.find_program(a.known, .None, .None).name
+        items.push(ticked("Default ($usual)", row.choice is .None, .Choose { id: id.clone(), client: .None }))
+        items.push(rule())
+        for p in installed {
+            items.push(ticked(p.name, row.choice == .Some(p.name.clone()), .Choose { id: id.clone(), client: .Some(p.name.clone()) }))
+        }
+        items.push(rule())
+    }
+    a.add_character(mut items, row)
+    a.offer = .Some(Offer { items, anchor: .Below(spot) })
+}
+
+pub fn App.offer_character(mut a: App, id: str) needs { Host } {
+    let .Some(row) = a.character(id) else { return }
+    let items: Vec<Item> = []
+    a.add_character(mut items, row)
+    a.offer_at_mouse(move items)
+}
+
+priv fn App.offer_at_mouse(mut a: App, move items: Vec<Item>) needs { Host } {
+    let (x, y) = jm.win32.cursor()
+    a.offer = .Some(Offer { items, anchor: .Mouse { x, y } })
+}
+
+priv fn App.add_character(a: App, mut items: Vec<Item>, row: jm.core.CharacterView) needs { Host } {
+    let id = row.id.clone()
+    if row.running {
+        items.push(item("Show _window", .Focus(id.clone())))
+        items.push(item("S_top client", .Stop(id.clone())))
+        items.push(rule())
+    }
+    items.push(item("_Rename\u{2026}", .Rename(id.clone())))
+    items.push(item("_Note\u{2026}", .AskNote(id.clone())))
+    items.push(item("_Launch options\u{2026}", .AskOptions(id.clone())))
+    if a.profile_menu(row) is .Some(menu) { items.push(menu) }
+    items.push(a.join_menu(row))
+    items.push(item(if row.hidden { "_Show in list" } else { "_Hide" }, .ToggleHidden(id.clone())))
+    items.push(rule())
+    items.push(item("Create desktop shortc_ut", .CreateShortcut { name: row.name.clone(), command: jm.core.Command { kind: .Play, target: .Some(id.clone()) } }))
+    let copy = item("_Copy session details", .CopySession(id.clone()))
+    copy.ready = !a.is_expired(row.account_id)
+    items.push(move copy)
+}
+
+priv fn App.is_expired(a: App, account: str) -> bool {
+    for entry in a.roster.accounts {
+        if entry.account.id == account { return entry.expired }
+    }
+    false
+}
+
+priv fn App.profile_menu(a: App, row: jm.core.CharacterView) -> Option<Item> needs { Host } {
+    if a.settings.find_program(a.known, row.choice, .None).name != "RuneLite" { return .None }
+    let profiles = jm.core.profiles_read(a.paths.profiles)
+    if profiles.is_empty() { return .None }
+    let shared = a.settings.options.lookup("RuneLite")
+    let current = jm.core.profiles_of(if row.options is .Some(_) { row.options.clone() } else { shared })
+    let sub: Vec<Item> = []
+    for profile in profiles {
+        let on = match current {
+            .Some(name) => jm.core.same_text(profile, name)
+            .None => false
+        }
+        sub.push(ticked(profile, on, .UseProfile { id: row.id.clone(), profile: profile.clone() }))
+    }
+    if row.options is .Some(_) {
+        sub.push(rule())
+        sub.push(item("_Use Settings", .UseSettings(row.id.clone())))
+    }
+    .Some(Item { label: "RuneLite profile", letter: "p", sub })
+}
+
+priv fn App.join_menu(a: App, row: jm.core.CharacterView) -> Item {
+    let sub: Vec<Item> = []
+    for g in a.roster.groups() {
+        let member = false
+        for name in row.groups {
+            if jm.core.same_text(name, g.name) { member = true }
+        }
+        sub.push(ticked(g.name, member, .ToggleGroup { id: row.id.clone(), group: g.name.clone(), join: !member }))
+    }
+    if !sub.is_empty() { sub.push(rule()) }
+    sub.push(item("_New group\u{2026}", .NewGroup(row.id.clone())))
+    Item { label: "Groups", letter: "g", sub }
+}
+
+priv fn App.group_items(a: App, name: str) -> Vec<Item> {
+    let .Some(group) = a.group(name) else { return [] }
+    let own = group.name.clone()
+    let stop = item("S_top", .StopGroup(own.clone()))
+    stop.ready = !group.running.is_empty()
+    [
+        item("_Play", .PlayGroup(own.clone())),
+        stop,
+        rule(),
+        item("_Rename\u{2026}", .RenameGroup(own.clone())),
+        item("Create desktop shortc_ut", .CreateShortcut { name: own.clone(), command: jm.core.Command { kind: .PlayGroup, target: .Some(own.clone()) } }),
+        item("_Delete group", .DeleteGroup(own.clone())),
+    ]
+}
+
+pub fn App.offer_group(mut a: App, name: str, spot: Option<ui.Id>) needs { Host } {
+    let items = a.group_items(name)
+    match spot {
+        .Some(id) => a.offer = .Some(Offer { items, anchor: .Below(id) })
+        .None => a.offer_at_mouse(move items)
+    }
+}
+
+priv fn App.window_items(a: App) -> Vec<Item> {
+    let running = !a.roster.running_rows().is_empty()
+    let arrange = item("_Arrange game windows", .Arrange)
+    let stop = item("S_top all clients", .StopAll)
+    arrange.ready = running
+    stop.ready = running
+    [arrange, stop]
+}
+
+pub fn App.offer_windows(mut a: App, spot: ui.Id) {
+    a.offer = .Some(Offer { items: a.window_items(), anchor: .Below(spot) })
+}
+
+pub fn App.offer_choice(mut a: App, choice: Choice, spot: ui.Id) {
+    let (items, _) = a.choice_items(choice)
+    a.offer = .Some(Offer { items, anchor: .Below(spot), drop: .List })
+}
+
+pub fn App.offer_tray(mut a: App, x: i32, y: i32) needs { Host } {
+    let items: Vec<Item> = []
+    for g in a.roster.groups() { items.push(plain("Play ${g.name}", .TrayGroup(g.name.clone()))) }
+    if !items.is_empty() { items.push(rule()) }
+    let menus: Vec<(str, Vec<Item>)> = []
+    for view in a.roster.account_views(a.local) {
+        let rows: Vec<Item> = []
+        for ch in view.characters {
+            if !ch.hidden || ch.running {
+                let one = ticked(ch.name, ch.running, .TrayPlay(ch.id.clone()))
+                one.ready = ch.ready
+                rows.push(move one)
+            }
+        }
+        if !view.expired && !rows.is_empty() { menus.push((view.name.clone(), move rows)) }
+    }
+    let count = menus.len()
+    for (name, rows) in move menus {
+        if count == 1 {
+            for one in move rows { items.push(move one) }
+        } else {
+            items.push(Item { label: name, sub: rows })
+        }
+    }
+    if count > 0 { items.push(rule()) }
+    if !a.roster.running_rows().is_empty() {
+        for one in a.window_items() { items.push(one.clone()) }
+        items.push(rule())
+    }
+    items.push(item("_Open JagexManager", .Restore))
+    items.push(item("E_xit", .Exit))
+    a.offer = .Some(Offer { items, anchor: .Mouse { x, y }, tray: true })
+}
+
+pub fn App.choose(mut a: App, id: str, client: Option<str>, mut c: ui.Cmds<Msg>) needs { Host } {
+    let .Some(row) = a.character(id) else { return }
+    a.roster.set_choice(row.account_id, id, client)
+    if a.save() { a.play(id, false, mut c) }
+}
+
+pub fn App.use_profile(mut a: App, id: str, profile: str) needs { Host } {
+    let .Some(row) = a.character(id) else { return }
+    let options = jm.core.profiles_pick(row.options, a.settings.options.lookup("RuneLite"), profile)
+    a.roster.set_launch(row.account_id, id, options, "RuneLite")
+    if a.save() { a.say("${row.name} starts RuneLite with the $profile profile.") }
+}
+
+pub fn App.use_settings(mut a: App, id: str) needs { Host } {
+    let .Some(row) = a.character(id) else { return }
+    a.roster.set_launch(row.account_id, id, .None, "RuneLite")
+    if a.save() { a.say("${row.name} uses the launch options from Settings.") }
+}
+
+pub fn App.toggle_group(mut a: App, id: str, group: str, join: bool) needs { Host } {
+    let .Some(row) = a.character(id) else { return }
+    if join { a.roster.join_group(row.account_id, id, group) } else { a.roster.leave_group(row.account_id, id, group) }
+    if a.save() { a.say(if join { "Added ${row.name} to $group." } else { "Took ${row.name} out of $group." }) }
+}
+
+pub fn App.toggle_hidden(mut a: App, id: str) needs { Host } {
+    let .Some(row) = a.character(id) else { return }
+    let hidden = !row.hidden
+    a.roster.set_hidden(row.account_id, id, hidden)
+    if !a.save() { return }
+    let owner = match a.account(row.account_id) {
+        .Some(view) => view.name
+        .None => ""
+    }
+    a.say(if !hidden {
+        "${row.name} is shown again."
+    } else if a.roster.search.is_empty() {
+        "Hid ${row.name}. Use the link under $owner to show it again."
+    } else {
+        "Hid ${row.name}. Clear the search, then use the link under $owner to show it again."
+    })
+}
+
+priv fn App.ask(mut a: App, title: str, question: str, note: str, answer: str, limit: u64, move asked: Asked) {
+    let text = ui.TextField {}
+    text.set(answer)
+    text.select_all()
+    a.prompt = .Some(Prompt { title: title.clone(), question: question.clone(), note: note.clone(), answer: text, limit, asked: move asked })
+}
+
+pub fn App.ask_name(mut a: App, id: str) {
+    let .Some(row) = a.character(id) else { return }
+    a.ask("Rename", "Name to show for ${row.real_name}", "Only shown in JagexManager. Leave it empty to show the character's own name.",
+        row.nickname ?? "", jm.core.NICKNAME_LIMIT, .Name(id.clone()))
+}
+
+pub fn App.ask_note(mut a: App, id: str) {
+    let .Some(row) = a.character(id) else { return }
+    a.ask("Note", "Note for ${row.name}", "Shown under the character and found by search. Leave it empty to remove it.",
+        row.note ?? "", jm.core.NOTE_LIMIT, .Note(id.clone()))
+}
+
+pub fn App.ask_options(mut a: App, id: str) {
+    let .Some(row) = a.character(id) else { return }
+    let client = a.settings.find_program(a.known, row.choice, .None).name
+    a.ask("Launch options", "Launch options for ${row.name} in $client",
+        "Replaces the launch options from Settings for this character. Leave it empty to use Settings.",
+        row.options ?? "", jm.core.OPTIONS_LIMIT, .Options { id: id.clone(), client })
+}
+
+pub fn App.ask_group(mut a: App, id: str) {
+    let .Some(row) = a.character(id) else { return }
+    a.ask("New group", "Name of the group to add ${row.name} to", "Play a whole group from the top of the list or the notification area.",
+        "", jm.core.GROUP_LIMIT, .NewGroup(id.clone()))
+}
+
+pub fn App.rename_group(mut a: App, name: str) {
+    a.ask("Rename group", "New name for $name", "Groups with the same name are joined together.", name, jm.core.GROUP_LIMIT, .GroupName(name.clone()))
+}
+
+pub fn App.answer(mut a: App) needs { Host } {
+    let taken = std.mem.replace(mut a.prompt, .None)
+    let .Some(p) = move taken else { return }
+    let text = p.answer.value.clone()
+    match p.asked {
+        .Name(id) => {
+            let .Some(row) = a.character(id) else { return }
+            a.roster.set_nickname(row.account_id, id, .Some(text))
+            if !a.save() { return }
+            let .Some(next) = a.character(id) else { return }
+            a.say(match next.nickname {
+                .Some(name) => "${next.real_name} is now shown as $name."
+                .None => "${next.real_name} shows its own name again."
+            })
+        }
+        .Note(id) => {
+            let .Some(row) = a.character(id) else { return }
+            a.roster.set_note(row.account_id, id, .Some(text))
+            if !a.save() { return }
+            let .Some(next) = a.character(id) else { return }
+            a.say(if next.note is .Some(_) { "Saved the note for ${next.name}." } else { "Removed the note for ${next.name}." })
+        }
+        .Options { id, client } => {
+            let .Some(row) = a.character(id) else { return }
+            a.roster.set_launch(row.account_id, id, .Some(text), client)
+            if !a.save() { return }
+            let .Some(next) = a.character(id) else { return }
+            a.say(match next.options {
+                .Some(options) => "${next.name} starts $client with $options."
+                .None => "${next.name} uses the launch options from Settings."
+            })
+        }
+        .NewGroup(id) => {
+            if jm.core.clean_str(text) is .Some(name) { a.toggle_group(id, name, true) }
+        }
+        .GroupName(old) => {
+            let .Some(name) = jm.core.clean_str(text) else { return }
+            if name == old { return }
+            let renamed = a.roster.retitle_group(old, name)
+            if a.save() { a.say("Renamed $old to $renamed.") }
+        }
+    }
+}
+
+pub fn App.delete_group(mut a: App, name: str) needs { Host } {
+    if !a.roster.delete_group(name) { return }
+    if a.save() { a.suggest("Deleted $name. Its characters are still on their accounts.", "Undo", .ReviveGroup(name.clone())) }
+}
+
+pub fn App.revive_group(mut a: App, name: str) needs { Host } {
+    let _ = a.roster.undo_delete_group()
+    if a.save() { a.say("$name is back.") }
+}
+
+pub fn App.copy_session(mut a: App, id: str) needs { Host } {
+    let .Some(row) = a.character(id) else { return }
+    let lines: Vec<str> = []
+    for entry in a.roster.accounts {
+        if entry.account.id == row.account_id {
+            for ch in entry.account.characters {
+                if ch.id == id {
+                    for (name, value) in jm.win32.client_variables(entry.account.session_id, ch) { lines.push("$name=$value") }
+                }
+            }
+        }
+    }
+    let copied = try {
+        jm.win32.clipboard_set_private(std.text.join(lines, "\r\n"))?
+        true
+    } catch {
+        jm.win32.Win32Error { .. } => false
+    }
+    a.say(if copied {
+        "Copied the session details for ${row.name}. Anyone with them can play as this character, so only paste them into programs you trust."
+    } else {
+        "The clipboard is in use by another program. Try again."
+    })
+}

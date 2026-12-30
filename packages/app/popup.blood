@@ -1,0 +1,291 @@
+namespace jm.app
+
+pub struct Item {
+    pub label: str = ""
+    pub letter: str = ""
+    pub act: Option<Msg> = .None
+    pub ready: bool = true
+    pub tick: Option<bool> = .None
+    pub sub: Vec<Item> = []
+}
+
+@derive(Copy, Eq)
+pub enum Drop {
+    Menu
+    List
+}
+
+pub enum Anchor {
+    Below(ui.Id)
+    Mouse { x: i32, y: i32 }
+}
+
+pub struct Offer {
+    pub items: Vec<Item>
+    pub anchor: Anchor
+    pub drop: Drop = .Menu
+    pub tray: bool = false
+}
+
+pub struct Panel {
+    pub items: Vec<Item>
+    pub at: Option<u64> = .None
+    pub w: f32
+    pub h: f32
+    pub x: f32
+    pub y: f32
+    pub area: jm.core.Area
+}
+
+pub struct Popup {
+    pub panel: Panel
+    pub drop: Drop
+    pub tray: bool
+    pub sub: Option<Panel> = .None
+    pub parent: u64 = 0
+    pub scale: f32 = 1.0
+    pub back: ui.Id = ui.Id.none()
+    pub unfold: Option<bool> = .None
+    pub shown: bool = false
+}
+
+pub struct Tip {
+    pub text: str
+    pub lines: Vec<str>
+    pub w: f32
+    pub h: f32
+    pub x: f32
+    pub y: f32
+}
+
+pub fn item(header: str, move act: Msg) -> Item {
+    let label: str = ""
+    let letter: str = ""
+    let parts = header.split("_")
+    for i in 0..parts.len() {
+        label.push(parts[i])
+        if i == 1 {
+            let key: view str = parts[1][0..1]
+            letter = lower("$key")
+        }
+    }
+    Item { label, letter, act: .Some(move act) }
+}
+
+pub fn plain(label: str, move act: Msg) -> Item {
+    Item { label: label.clone(), act: .Some(move act) }
+}
+
+pub fn ticked(label: str, tick: bool, move act: Msg) -> Item {
+    Item { label: label.clone(), act: .Some(move act), tick: .Some(tick) }
+}
+
+pub fn rule() -> Item { Item { ready: false } }
+
+pub fn Item.is_rule(i: Item) -> bool { i.label.is_empty() }
+
+pub fn Item.open(i: Item) -> bool { i.ready && !i.is_rule() }
+
+priv fn has_ticks(items: Vec<Item>) -> bool {
+    for i in items {
+        if i.tick is .Some(_) { return true }
+    }
+    false
+}
+
+pub fn Item.height(i: Item, drop: Drop, l: Look) -> f32 {
+    let line = l.line(.Body)
+    if drop == .List { return line + 20.0 }
+    if i.is_rule() { return 5.0 }
+    let inner = line
+    if i.tick is .Some(_) { inner = std.num.max(inner, 20.0) }
+    if !i.sub.is_empty() { inner = std.num.max(inner, if l.game { 19.0 } else { 17.0 }) }
+    inner + 16.0
+}
+
+pub fn measure(host: u64, text: str, size: f32, face: u8) -> f32 needs { ui.WindowHost } {
+    let none: Vec<u8> = []
+    ui.WindowHost.measure_text(host, std.bytes.of_str(text), size, face.to_u64(), none)
+}
+
+pub fn Panel.size(items: Vec<Item>, drop: Drop, l: Look, host: u64, least: f32) -> (f32, f32) needs { ui.WindowHost } {
+    let font = l.font(.Body)
+    let widest: f32 = 0.0
+    let tall: f32 = 0.0
+    for i in items {
+        let w = measure(host, i.label, font.size_pt, font.face)
+        if !i.sub.is_empty() { w += 24.0 }
+        widest = std.num.max(widest, w)
+        tall += i.height(drop, l)
+    }
+    if drop == .List {
+        return (std.num.max(std.f32.ceil(widest) + 31.0, least), std.f32.round(tall + 13.0))
+    }
+    let side: f32 = if has_ticks(items) { 54.0 } else { 28.0 }
+    (std.num.max(std.f32.ceil(widest) + side, 140.0), std.f32.round(tall + 8.0))
+}
+
+pub fn Panel.top(p: Panel, at: u64, drop: Drop, l: Look) -> f32 {
+    let y: f32 = if drop == .List { 5.5 } else { 4.0 }
+    for i in 0..at {
+        y += p.items[i].height(drop, l)
+    }
+    y
+}
+
+pub fn Panel.next(p: Panel, step: i64) -> Option<u64> {
+    let n = p.items.len().to_i64()
+    if n == 0 { return .None }
+    let at: i64 = match p.at {
+        .Some(ix) => ix.to_i64()
+        .None => if step > 0 { -1 } else { n }
+    }
+    for _ in 0..n {
+        at = (at + step + n) % n
+        if p.items[at.to_u64()].open() { return .Some(at.to_u64()) }
+    }
+    .None
+}
+
+pub fn Panel.lettered(p: Panel, letter: str) -> Option<u64> {
+    for i in 0..p.items.len() {
+        if p.items[i].open() && !letter.is_empty() && p.items[i].letter == letter { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Popup.mark_sub(mut p: Popup, at: Option<u64>) {
+    let held = std.mem.replace(mut p.sub, .None)
+    if move held is .Some(s) {
+        s.at = at
+        p.sub = .Some(move s)
+    }
+}
+
+pub fn Popup.point(mut p: Popup, level: u64, ix: u64) {
+    if level == 1 {
+        p.mark_sub(.Some(ix))
+        p.panel.at = .Some(p.parent)
+    } else {
+        p.panel.at = .Some(ix)
+        p.mark_sub(.None)
+    }
+}
+
+pub fn Popup.open_sub(mut p: Popup, ix: u64, first: bool) {
+    if p.panel.at != .Some(ix) || ix >= p.panel.items.len() { return }
+    if p.sub is .Some(_) && p.parent == ix { return }
+    p.sub = .None
+    if p.panel.items[ix].sub.is_empty() || !p.panel.items[ix].ready { return }
+    p.parent = ix
+    p.unfold = .Some(first)
+}
+
+pub fn Popup.step(mut p: Popup, level: u64, step: i64) {
+    if level == 1 {
+        let at: Option<u64> = match p.sub {
+            .Some(s) => s.next(step)
+            .None => .None
+        }
+        p.mark_sub(at)
+    } else {
+        p.panel.at = p.panel.next(step)
+        p.sub = .None
+    }
+}
+
+pub fn draw_panel(p: Panel, drop: Drop, level: u64, l: Look, mut v: ui.View<Msg>) {
+    let back = v.style(ui.Style.plain().with_bg(if drop == .List { l.drop } else { l.menu }))
+    let flow = Flow { y: if drop == .List { 5.5 } else { 4.0 } }
+    let tall = p.top(p.items.len(), drop, l) + 4.0
+    let ticks = has_ticks(p.items)
+    v.col("panel", ui.Box { w: .Fill, h: .Fill, style: back }) { mut v =>
+        if tall > p.h + 4.5 {
+            v.scroll("scroll", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_items(p, drop, level, ticks, l, mut flow, mut v) }
+        } else {
+            draw_items(p, drop, level, ticks, l, mut flow, mut v)
+        }
+        v.describe_dialog()
+    }
+}
+
+priv fn draw_items(p: Panel, drop: Drop, level: u64, ticks: bool, l: Look, mut f: Flow, mut v: ui.View<Msg>) {
+    v.spacer("top", fixed(1.0), fixed(std.f32.round(f.y)))
+    for i in 0..p.items.len() {
+        if p.items[i].is_rule() {
+            draw_rule(i, p.w, l, mut f, mut v)
+        } else {
+            draw_item(p.items[i], i, p, drop, level, ticks, l, mut f, mut v)
+        }
+    }
+}
+
+priv fn draw_rule(ix: u64, w: f32, l: Look, mut f: Flow, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style.plain().with_bg(l.menu_rule))
+    v.col_ix(ix, ui.Box { w: fixed(w), h: fixed(f.take(5.0)), pad: inset(1.0, 2.0, 1.0, 0.0) }) { mut v =>
+        v.rect("line", ui.Box { w: .Fill, h: fixed(1.0), style: st })
+    }
+}
+
+priv fn draw_item(i: Item, ix: u64, p: Panel, drop: Drop, level: u64, ticks: bool, l: Look, mut f: Flow, mut v: ui.View<Msg>) {
+    let list = drop == .List
+    let hot = p.at == .Some(ix) && i.ready
+    let ink = if i.ready { l.text } else { l.menu_off }
+    let tall = i.height(drop, l)
+    let slip = f.slip()
+    let h = f.take(tall)
+    let fill = if list { l.drop_hot } else { l.menu_hot }
+    let chosen = list && i.tick == .Some(true)
+    let st = v.style(ui.Style.plain().with_bg(if hot || chosen { fill } else { ui.Color.clear() }).with_radius(4.0))
+    let pad = if list { inset(4.5, 2.0, 4.5, 0.0) } else { inset(5.0, 1.0, 5.0, 1.0) }
+    let inner = if list { h - 2.0 } else { h - 2.0 }
+    v.col_ix(ix, ui.Box { w: fixed(p.w), h: fixed(h), pad }) { mut v =>
+        v.stack("fill", ui.Box { w: .Fill, h: fixed(inner), style: st }) { mut v =>
+            if chosen {
+                let pill = v.style(ui.Style.plain().with_bg(l.accent.rest).with_radius(2.0))
+                v.col("pill", ui.Box { w: fixed(3.0), h: .Fill, justify: .Center }) { mut v =>
+                    v.rect("mark", ui.Box { w: fixed(3.0), h: fixed(16.0), style: pill })
+                }
+            }
+            v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: inset(if list { 10.0 } else { 9.0 }, 0.0, 9.0, 0.0) }) { mut v =>
+                if ticks && !list {
+                    if i.tick is .Some(on) {
+                        let rim = v.style(ui.Style.plain().with_border(1.0, l.check).with_radius(4.0))
+                        v.row("tick", ui.Box { w: fixed(20.0), h: fixed(20.0), align: .Center, justify: .Center, style: rim }) { mut v =>
+                            if on { icon("mark", "\u{E73E}", 16.0, ink, mut v) }
+                        }
+                        v.spacer("tick-gap", fixed(6.0), fixed(1.0))
+                    } else {
+                        v.spacer("tick-gap", fixed(26.0), fixed(1.0))
+                    }
+                }
+                v.row("text", ui.Box { w: .Fill, h: .Hug }) { mut v => line("label", i.label, l, .Body, ink, mut v, slip) }
+                if !i.sub.is_empty() {
+                    v.col("arrow", ui.Box { w: .Hug, h: .Hug, pad: inset(0.0, 3.0, 0.0, 0.0) }) { mut v => icon("icon", "\u{E76C}", l.font(.Body).size_pt, ink, mut v) }
+                }
+            }
+        }
+        if i.ready { v.on_click(.Take { level, ix }) }
+        let there = p.at == .Some(ix)
+        v.on_input_masked(ui.InputMask.of(.Move)) { move e => if there { .Pass } else { .Send(.Point { level, ix }) } }
+    }
+    v.describe_label(i.label)
+}
+
+pub fn draw_tip(t: Tip, l: Look, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style.plain().with_bg(l.menu))
+    let ink = ui.Style.plain().with_color(l.text).with_font(ui.Font.sized(12.0, FACE_TIP))
+    let flow = Flow { y: 7.0 }
+    v.col("tip", ui.Box { w: .Fill, h: .Fill, style: st, pad: inset(10.0, 7.0, 0.0, 0.0) }) { mut v =>
+        for i in 0..t.lines.len() {
+            let h = flow.take(15.96)
+            v.row_ix(i, ui.Box { w: .Hug, h: fixed(h) }) { mut v => print("line", t.lines[i], .Hug, h, ink, mut v) }
+        }
+    }
+}
+
+pub fn lower(text: str) -> str {
+    let out = std.text.Builder.with_capacity(text.len())
+    for ch in text.chars() { out.push_scalar(if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }) }
+    out.finish()
+}

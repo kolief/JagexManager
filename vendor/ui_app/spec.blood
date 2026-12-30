@@ -1,0 +1,266 @@
+namespace ui.app
+
+@derive(Copy, Eq, Show)
+pub struct Main {}
+
+pub const MAIN: ui.app.Main = ui.app.Main {}
+
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f32
+    pub y: f32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Point.new(x: f32, y: f32) -> ui.app.Point { ui.app.Point { x, y } }
+
+@derive(Copy, Eq, Show)
+pub enum Toolbar {
+    None
+    Unified { pub sidebar_w: f32 = 0.0 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClosePolicy {
+    Close
+
+    Hide
+
+    Ask
+}
+
+@derive(Copy, Eq, Show)
+pub enum QuitPolicy {
+    LastWindowClosed
+
+    Explicit
+
+    Ask
+}
+
+@derive(Copy, Eq, Show)
+pub enum WindowKind {
+    Standard {
+        pub initial_size: ui.Size
+        pub initial_origin: Option<ui.app.Point> = .None
+        pub min: Option<ui.Size> = .None
+        pub toolbar: ui.app.Toolbar = .None
+        pub close: ui.app.ClosePolicy = .Close
+        pub visible: bool = true
+        pub tabbed: bool = false
+    }
+    FloatingPanel {
+        pub size: ui.Size
+        pub origin: Option<ui.app.Point> = .None
+        pub min: Option<ui.Size> = .None
+        pub focus: ui.PanelFocus = ui.PanelFocus.NonActivating
+        pub ignores_mouse: bool = false
+        pub close: ui.app.ClosePolicy = .Hide
+        pub visible: bool = true
+    }
+    OverlayHud {
+        pub size: ui.Size
+        pub origin: Option<ui.app.Point> = .None
+        pub ignores_mouse: bool = false
+        pub level: ui.WindowLevel = ui.WindowLevel.Status
+        pub close: ui.app.ClosePolicy = .Hide
+        pub visible: bool = true
+    }
+}
+
+@derive(Copy)
+pub struct WindowSpec {
+    pub kind: ui.app.WindowKind
+    pub theme: ui.tokens.Theme = ui.tokens.Theme.Dark
+    pub motion: ui.MotionPref = ui.MotionPref.Full
+    pub screen_share_private: bool = false
+    pub capacity: u64 = 256u64
+}
+
+@budget(max_heap_allocs: 0)
+pub fn theme_eq(a: ui.tokens.Theme, b: ui.tokens.Theme) -> bool {
+    match a {
+        .Dark => b is .Dark
+        .Light => b is .Light
+    }
+}
+
+impl std.Eq for ui.app.WindowSpec {
+    fn eq(a: ui.app.WindowSpec, b: ui.app.WindowSpec) -> bool {
+        a.kind == b.kind
+            && ui.app.theme_eq(a.theme, b.theme)
+            && a.motion == b.motion
+            && a.capacity == b.capacity
+            && a.screen_share_private == b.screen_share_private
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WindowSpec.standard(w: f32, h: f32) -> ui.app.WindowSpec {
+    ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w, h } } }
+}
+
+pub struct FontSpec {
+    pub face: u8
+    pub spec: str
+    pub weight: u8 = 0u8
+}
+
+pub struct FontSet {
+    items: Vec<ui.app.FontSpec> = []
+}
+
+pub fn FontSet.new() -> ui.app.FontSet { ui.app.FontSet {} }
+
+@budget(max_heap_allocs: 0)
+pub fn FontSet.len(fs: ui.app.FontSet) -> u64 { fs.items.len() }
+
+pub fn FontSet.add(mut fs: ui.app.FontSet, face: u8, spec: str, weight: u8 = 0u8) {
+    let i: u64 = 0u64
+    while i < fs.items.len() {
+        if fs.items[i].face == face && fs.items[i].weight == weight {
+            fs.items[i].spec = spec.clone()
+            return
+        }
+        i += 1u64
+    }
+    fs.items.push(ui.app.FontSpec { face, spec: spec.clone(), weight })
+}
+
+@derive(Copy, Eq, Show)
+pub struct OpenError<WinId> { pub id: WinId }
+
+pub const FD_WAKE_EVENT_KIND: u32 = 0x4001u32
+
+pub const DEFAULT_IDLE_WAIT_MS: u64 = 60_000u64
+
+pub const ACTIVE_WAIT_MS: u64 = 16u64
+
+pub const DEGRADED_FD_WAIT_MS: u64 = 4u64
+
+priv const PER_WINDOW_EVENT_CAP: u64 = 64u64
+
+priv const OS_LINUX: u8 = 0u8
+priv const OS_MACOS: u8 = 1u8
+
+@budget(max_heap_allocs: 0)
+priv fn kind_initial_size(k: ui.app.WindowKind) -> ui.Size {
+    match k {
+        .Standard { initial_size, .. } => initial_size
+        .FloatingPanel { size, .. } => size
+        .OverlayHud { size, .. } => size
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kind_visible(k: ui.app.WindowKind) -> bool {
+    match k {
+        .Standard { visible, .. } => visible
+        .FloatingPanel { visible, .. } => visible
+        .OverlayHud { visible, .. } => visible
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kind_close_policy(k: ui.app.WindowKind) -> ui.app.ClosePolicy {
+    match k {
+        .Standard { close, .. } => close
+        .FloatingPanel { close, .. } => close
+        .OverlayHud { close, .. } => close
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kind_min_size(k: ui.app.WindowKind) -> ui.Size {
+    let opt = match k {
+        .Standard { min, .. } => min
+        .FloatingPanel { min, .. } => min
+        .OverlayHud { .. } => Option<ui.Size>.None
+    }
+    match opt {
+        .Some(sz) => sz
+        .None => ui.Size { w: 0.0, h: 0.0 }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kind_sidebar_w(k: ui.app.WindowKind) -> f32 {
+    match k {
+        .Standard { toolbar, .. } => match toolbar {
+            .None => 0.0
+            .Unified { sidebar_w } => sidebar_w
+        }
+        _ => 0.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kind_origin(k: ui.app.WindowKind) -> Option<ui.app.Point> {
+    match k {
+        .Standard { initial_origin, .. } => initial_origin
+        .FloatingPanel { origin, .. } => origin
+        .OverlayHud { origin, .. } => origin
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kind_level(k: ui.app.WindowKind) -> Option<ui.WindowLevel> {
+    match k {
+        .OverlayHud { level, .. } => .Some(level)
+        _ => .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WindowKind.surface_mode(k: ui.app.WindowKind, start_hidden: bool) -> ui.SurfaceMode {
+    let mn = kind_min_size(k)
+    match k {
+        .Standard { toolbar, tabbed, .. } => .Standard {
+            start_hidden
+            unified_toolbar: !(toolbar is .None)
+            tabbed
+            min_w_pt: mn.w
+            min_h_pt: mn.h
+        }
+        .FloatingPanel { focus, ignores_mouse, .. } => .FloatingPanel {
+            start_hidden
+            focus
+            ignores_mouse
+            min_w_pt: mn.w
+            min_h_pt: mn.h
+        }
+        .OverlayHud { ignores_mouse, .. } => .OverlayHud {
+            start_hidden
+            ignores_mouse
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WindowKind.headless_mode(k: ui.app.WindowKind, scale: ui.BackingScale) -> ui.SurfaceMode {
+    let mn = kind_min_size(k)
+    .Headless { scale, min_w_pt: mn.w, min_h_pt: mn.h }
+}
+
+priv const MAX_LOGICAL_PT: f32 = 16384.0
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_min_pt(v: f32) -> f32 {
+    let pos = ui.nonneg_f32(v)
+    if pos > MAX_LOGICAL_PT { MAX_LOGICAL_PT } else { pos }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_open_dim(dim: f32, min_pt: f32) -> u64 {
+    let base = clamp_min_pt(dim)
+    let min_c = clamp_min_pt(min_pt)
+    let want = if min_c > base { min_c } else { base }
+    let floor_u = want.to_u64()
+    if floor_u.to_f32() < want { floor_u + 1u64 } else { floor_u }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_logical_pt(v: f32, min_pt: f32) -> u32 {
+    let d = clamp_open_dim(v, min_pt)
+    if d < 10u64 { 0u32 } else { d.to_u32() }
+}

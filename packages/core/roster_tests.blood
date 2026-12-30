@@ -1,0 +1,426 @@
+namespace jm.core
+
+priv fn make_char(id: str, name: str) -> Character {
+    Character {
+        id: id.clone()
+        name: name.clone()
+        membership: .None
+    }
+}
+
+priv fn make_char_mem(id: str, name: str, ends: i64, renews: bool) -> Character {
+    Character {
+        id: id.clone()
+        name: name.clone()
+        membership: .Some(Membership { ends_unix: .Some(ends), renews: renews })
+    }
+}
+
+priv fn make_creds(tag: str) -> Credentials {
+    Credentials {
+        access_token: "acc_${tag}"
+        refresh_token: "ref_${tag}"
+        id_token: "id_${tag}"
+    }
+}
+
+priv fn make_account(id: str, name: str, move chars: Vec<Character>) -> Account {
+    Account {
+        id: id.clone()
+        name: name.clone()
+        session_id: "sess_${id}"
+        characters: move chars
+        preferences: Map.new()
+        credentials: .None
+    }
+}
+
+test "roster new, from_accounts, to_accounts, and searchable" {
+    let r = Roster.new()
+    assert r.accounts.len() == 0
+    assert r.sort == .Jagex
+    assert r.keep_placement == true
+    assert Roster.total_characters(r) == 0
+    assert !Roster.searchable(r)
+
+    let a1 = make_account("a1", "Main", [
+        make_char("c1", "Alpha"),
+        make_char("c2", "Beta"),
+        make_char("c3", "Gamma"),
+    ])
+    let a2 = make_account("a2", "Alt", [
+        make_char("c4", "Delta"),
+        make_char("c5", "Epsilon"),
+    ])
+    let r2 = Roster.from_accounts([a1, a2])
+    assert Roster.total_characters(r2) == 5
+    assert !Roster.searchable(r2)
+
+    let a3 = make_account("a3", "Third", [make_char("c6", "Zeta")])
+    Roster.add_account(mut r2, move a3)
+    assert Roster.total_characters(r2) == SEARCH_FROM
+    assert Roster.searchable(r2)
+
+    let exported = Roster.to_accounts(r2)
+    assert exported.len() == 3
+    assert exported[0].id == "a1"
+    assert exported[2].id == "a3"
+}
+
+test "add_account merges existing account and preserves surviving preferences" {
+    let r = Roster.new()
+    let a1 = make_account("a1", "OldName", [
+        make_char("c1", "Alpha"),
+        make_char("c2", "Beta"),
+    ])
+    Roster.add_account(mut r, move a1)
+    r.accounts[0].expired = true
+    Roster.set_nickname(mut r, "a1", "c1", .Some("MainChar"))
+    Roster.set_note(mut r, "a1", "c2", .Some("Will be dropped"))
+
+    let updated = Account {
+        id: "a1"
+        name: "NewName"
+        session_id: "sess_new"
+        characters: [
+            make_char("c1", "AlphaRenamed"),
+            make_char("c3", "Gamma"),
+        ]
+        preferences: Map.new()
+        credentials: .Some(make_creds("v2"))
+    }
+    Roster.add_account(mut r, move updated)
+
+    assert r.accounts.len() == 1
+    assert r.accounts[0].expired == false
+    assert r.accounts[0].account.name == "NewName"
+    assert r.accounts[0].account.session_id == "sess_new"
+    assert r.accounts[0].account.credentials == .Some(make_creds("v2"))
+    assert Roster.get_preference(r, "a1", "c1").nickname == .Some("MainChar")
+    assert !r.accounts[0].account.preferences.contains("c2")
+    assert Roster.get_preference(r, "a1", "c3") == Preference.empty()
+}
+
+test "remove_account removes account and clears running characters" {
+    let r = Roster.new()
+    Roster.add_account(mut r, make_account("a1", "One", [make_char("c1", "Alpha")]))
+    Roster.add_account(mut r, make_account("a2", "Two", [make_char("c2", "Beta")]))
+    r.running.insert("c1", 1000)
+    r.running.insert("c2", 2000)
+
+    assert !Roster.remove_account(mut r, "missing")
+    assert Roster.remove_account(mut r, "a1")
+    assert r.accounts.len() == 1
+    assert r.accounts[0].account.id == "a2"
+    assert !r.running.contains("c1")
+    assert r.running.contains("c2")
+}
+
+test "move_account reorders and handles bounds" {
+    let r = Roster.new()
+    Roster.add_account(mut r, make_account("a1", "One", []))
+    Roster.add_account(mut r, make_account("a2", "Two", []))
+    Roster.add_account(mut r, make_account("a3", "Three", []))
+
+    assert !Roster.move_account(mut r, 5, 0)
+    assert !Roster.move_account(mut r, 1, 1)
+
+    assert Roster.move_account(mut r, 0, 99)
+    assert r.accounts[0].account.id == "a2"
+    assert r.accounts[1].account.id == "a3"
+    assert r.accounts[2].account.id == "a1"
+
+    assert Roster.move_account(mut r, 2, 1)
+    assert r.accounts[0].account.id == "a2"
+    assert r.accounts[1].account.id == "a1"
+    assert r.accounts[2].account.id == "a3"
+}
+
+test "preference mutations normalize, clear options on choice change, and prune empty" {
+    let r = Roster.new()
+    Roster.add_account(mut r, make_account("a1", "Main", [make_char("c1", "Zezima")]))
+
+    Roster.set_choice(mut r, "a1", "c1", .Some("  RuneLite  "))
+    Roster.set_options(mut r, "a1", "c1", .Some("  --debug  "))
+    let p1 = Roster.get_preference(r, "a1", "c1")
+    assert p1.choice == .Some("RuneLite")
+    assert p1.options == .Some("--debug")
+
+    Roster.set_choice(mut r, "a1", "c1", .Some("RuneLite"))
+    assert Roster.get_preference(r, "a1", "c1").options == .Some("--debug")
+
+    Roster.set_choice(mut r, "a1", "c1", .Some("HDOS"))
+    let p2 = Roster.get_preference(r, "a1", "c1")
+    assert p2.choice == .Some("HDOS")
+    assert p2.options == .None
+
+    Roster.set_nickname(mut r, "a1", "c1", .Some("Boss"))
+    assert Roster.get_preference(r, "a1", "c1").nickname == .Some("Boss")
+    Roster.set_nickname(mut r, "a1", "c1", .Some("  Zezima  "))
+    assert Roster.get_preference(r, "a1", "c1").nickname == .None
+
+    Roster.set_note(mut r, "a1", "c1", .Some("  Slayer alt  "))
+    assert Roster.get_preference(r, "a1", "c1").note == .Some("Slayer alt")
+    Roster.set_hidden(mut r, "a1", "c1", true)
+    assert Roster.get_preference(r, "a1", "c1").hidden == true
+
+    let bad_pl = Placement { normal: Area { left: 0, top: 0, width: 0, height: 600 }, maximised: false }
+    Roster.set_placement(mut r, "a1", "c1", .Some(bad_pl))
+    assert Roster.get_preference(r, "a1", "c1").placement == .None
+
+    let good_pl = Placement { normal: Area { left: 10, top: 20, width: 800, height: 600 }, maximised: false }
+    Roster.set_placement(mut r, "a1", "c1", .Some(good_pl))
+    assert Roster.get_preference(r, "a1", "c1").placement == .Some(good_pl)
+
+    Roster.stamp_played(mut r, "a1", "c1", 1700000000)
+    assert Roster.get_preference(r, "a1", "c1").played_unix == .Some(1700000000)
+
+    Roster.add_account(mut r, make_account("a2", "Clean", [make_char("c2", "Pure")]))
+    Roster.set_note(mut r, "a2", "c2", .Some("temp"))
+    assert r.accounts[1].account.preferences.contains("c2")
+    Roster.set_note(mut r, "a2", "c2", .Some("   "))
+    assert !r.accounts[1].account.preferences.contains("c2")
+}
+
+test "import_preferences preserves played_unix, placement, and playtime" {
+    let r = Roster.new()
+    Roster.add_account(mut r, make_account("a1", "Main", [make_char("c1", "Hero")]))
+    let pl = Placement { normal: Area { left: 1, top: 2, width: 800, height: 600 }, maximised: true }
+    Roster.set_placement(mut r, "a1", "c1", .Some(pl))
+    Roster.stamp_played(mut r, "a1", "c1", 55555)
+    let p_cur = Roster.get_preference(r, "a1", "c1")
+    p_cur.playtime.push(PlayDay { year: 2026, month: 4, day: 1, seconds: 3600 })
+    r.accounts[0].account.preferences.insert("c1", move p_cur)
+
+    let incoming: Map<str, Preference> = Map.new()
+    incoming.insert("c1", Preference {
+        choice: .Some("RuneLite")
+        nickname: .Some("MyHero")
+        options: .None
+        hidden: true
+        played_unix: .Some(99999)
+        groups: ["Raids"]
+        note: .Some("Imported")
+        placement: .None
+        playtime: []
+    })
+    Roster.import_preferences(mut r, incoming)
+
+    let after = Roster.get_preference(r, "a1", "c1")
+    assert after.choice == .Some("RuneLite")
+    assert after.nickname == .Some("MyHero")
+    assert after.hidden == true
+    assert after.note == .Some("Imported")
+    assert after.groups.len() == 1
+    assert after.groups[0] == "Raids"
+    assert after.played_unix == .Some(55555)
+    assert after.placement == .Some(pl)
+    assert after.playtime.len() == 1
+    assert after.playtime[0].seconds == 3600
+}
+
+test "groups create, canonicalize, rename, delete, and undo" {
+    let r = Roster.new()
+    Roster.add_account(mut r, make_account("a1", "Main", [
+        make_char("c1", "Alpha"),
+        make_char("c2", "Beta"),
+    ]))
+    Roster.add_account(mut r, make_account("a2", "Alt", [
+        make_char("c3", "Gamma"),
+    ]))
+
+    Roster.set_nickname(mut r, "a1", "c1", .Some("Leader"))
+    Roster.join_group(mut r, "a1", "c1", "Raids")
+    Roster.join_group(mut r, "a2", "c3", "raids")
+    Roster.join_group(mut r, "a1", "c2", "AFK")
+
+    let gs = Roster.groups(r)
+    assert gs.len() == 2
+    assert gs[0].name == "AFK"
+    assert gs[1].name == "Raids"
+    assert gs[1].character_ids.len() == 2
+    assert gs[1].character_ids[0] == "c1"
+    assert gs[1].character_ids[1] == "c3"
+    assert gs[1].detail == "Leader · Gamma"
+
+    let found = Roster.find_group(r, "RAIDS")
+    assert found.is_some()
+
+    Roster.rename_group(mut r, "raids", "Bossing")
+    assert Roster.find_group(r, "Raids").is_none()
+    let renamed = Roster.find_group(r, "bossing")
+    let .Some(rg) = renamed else {
+        assert false
+        return
+    }
+    assert rg.name == "Bossing"
+    assert rg.character_ids.len() == 2
+
+    Roster.leave_group(mut r, "a1", "c1", "BOSSING")
+    let .Some(after_leave) = Roster.find_group(r, "Bossing") else {
+        assert false
+        return
+    }
+    assert after_leave.character_ids.len() == 1
+    assert after_leave.character_ids[0] == "c3"
+
+    Roster.join_group(mut r, "a1", "c1", "Bossing")
+    assert !Roster.delete_group(mut r, "NoSuchGroup")
+    assert Roster.delete_group(mut r, "bossing")
+    assert Roster.find_group(r, "Bossing").is_none()
+    assert r.last_deleted_group.is_some()
+
+    assert Roster.undo_delete_group(mut r)
+    assert r.last_deleted_group.is_none()
+    assert !Roster.undo_delete_group(mut r)
+
+    let .Some(restored) = Roster.find_group(r, "Bossing") else {
+        assert false
+        return
+    }
+    assert restored.name == "Bossing"
+    assert restored.character_ids.len() == 2
+    assert restored.character_ids[0] == "c1"
+    assert restored.character_ids[1] == "c3"
+}
+
+test "find_character matches ID, nickname, and real name case-insensitively" {
+    let r = Roster.new()
+    Roster.add_account(mut r, make_account("a1", "Main", [
+        make_char("id-1", "RealOne"),
+        make_char("id-2", ""),
+    ]))
+    Roster.set_nickname(mut r, "a1", "id-1", .Some("NickOne"))
+
+    assert Roster.find_character(r, "id-1") == .Some(("a1", "id-1"))
+    assert Roster.find_character(r, "nickone") == .Some(("a1", "id-1"))
+    assert Roster.find_character(r, "REALONE") == .Some(("a1", "id-1"))
+    assert Roster.find_character(r, "unnamed character") == .Some(("a1", "id-2"))
+    assert Roster.find_character(r, "nobody") == .None
+}
+
+test "character_matches_search checks name, nickname, note, and account name" {
+    let r = Roster.new()
+    Roster.add_account(mut r, make_account("a1", "IronmanAccount", [
+        make_char("c1", "Skiller"),
+        make_char("c2", "HiddenGuy"),
+    ]))
+    Roster.set_nickname(mut r, "a1", "c1", .Some("Woodcutter"))
+    Roster.set_note(mut r, "a1", "c1", .Some("WC guild"))
+    Roster.set_hidden(mut r, "a1", "c2", true)
+
+    assert Roster.character_matches_search(r, "a1", "c1")
+    assert Roster.character_matches_search(r, "a1", "c2")
+
+    r.search = "wood"
+    assert Roster.character_matches_search(r, "a1", "c1")
+    assert !Roster.character_matches_search(r, "a1", "c2")
+
+    r.search = "GUILD"
+    assert Roster.character_matches_search(r, "a1", "c1")
+
+    r.search = "ironman"
+    assert Roster.character_matches_search(r, "a1", "c1")
+    assert !Roster.character_matches_search(r, "a1", "c2")
+
+    r.accounts[0].show_hidden = true
+    assert Roster.character_matches_search(r, "a1", "c2")
+    r.accounts[0].show_hidden = false
+    r.running.insert("c2", 1234)
+    assert Roster.character_matches_search(r, "a1", "c2")
+}
+
+test "sorted_characters respects Jagex vs Played order" {
+    let r = Roster.new()
+    Roster.add_account(mut r, make_account("a1", "Main", [
+        make_char("c1", "First"),
+        make_char("c2", "Second"),
+        make_char("c3", "Third"),
+    ]))
+    Roster.stamp_played(mut r, "a1", "c1", 100)
+    Roster.stamp_played(mut r, "a1", "c3", 300)
+
+    r.sort = .Jagex
+    let jagex_order = Roster.sorted_characters(r, 0)
+    assert jagex_order[0].id == "c1"
+    assert jagex_order[1].id == "c2"
+    assert jagex_order[2].id == "c3"
+
+    r.sort = .Played
+    let played_order = Roster.sorted_characters(r, 0)
+    assert played_order[0].id == "c3"
+    assert played_order[1].id == "c1"
+    assert played_order[2].id == "c2"
+
+    assert Roster.sorted_characters(r, 99).len() == 0
+}
+
+test "take_membership_warning fires once per character expiration and skips hidden/expired/renewing" {
+    let now: i64 = 1000000
+    let day: i64 = 86400
+    let r = Roster.new()
+    Roster.add_account(mut r, make_account("a1", "Main", [
+        make_char_mem("c1", "LapsingOne", now + day / 2, false),
+        make_char_mem("c2", "Renewing", now + day, true),
+        make_char_mem("c3", "PlentyLeft", now + 10 * day, false),
+        make_char_mem("c4", "AlreadyEnded", now - 10, false),
+        make_char_mem("c5", "HiddenLapsing", now + day, false),
+    ]))
+    Roster.set_hidden(mut r, "a1", "c5", true)
+
+    Roster.add_account(mut r, make_account("a2", "ExpiredAcct", [
+        make_char_mem("c6", "ExpiredChar", now + day, false),
+    ]))
+    r.accounts[1].expired = true
+
+    let w1 = Roster.take_membership_warning(mut r, now)
+    assert w1 == .Some("Membership for LapsingOne ends in 1 day and will not renew.")
+
+    let w2 = Roster.take_membership_warning(mut r, now)
+    assert w2 == .None
+
+    let r2 = Roster.new()
+    Roster.add_account(mut r2, make_account("m1", "Multi", [
+        make_char_mem("x1", "One", now + 2 * day, false),
+        make_char_mem("x2", "Two", now + 2 * day, false),
+        make_char_mem("x3", "Three", now + 2 * day, false),
+        make_char_mem("x4", "Four", now + 2 * day, false),
+        make_char_mem("x5", "Five", now + 2 * day, false),
+    ]))
+    let wm = Roster.take_membership_warning(mut r2, now)
+    assert wm == .Some("Memberships for One, Two, Three and 2 others end within 3 days and will not renew.")
+}
+
+test "check_handover returns Ready, SignIn, and Stranger" {
+    let r = Roster.new()
+    let a1 = Account {
+        id: "a1"
+        name: "WithCreds"
+        session_id: "s1"
+        characters: []
+        preferences: Map.new()
+        credentials: .Some(make_creds("a1"))
+    }
+    let a2 = Account {
+        id: "a2"
+        name: "NoCreds"
+        session_id: "s2"
+        characters: []
+        preferences: Map.new()
+        credentials: .None
+    }
+    Roster.add_account(mut r, move a1)
+    Roster.add_account(mut r, move a2)
+
+    assert Roster.check_handover(r, "unknown", .None) == .SignIn
+
+    assert Roster.check_handover(r, "a1", .None) == .Ready
+    assert Roster.check_handover(r, "a1", .Some("a1")) == .Ready
+    assert Roster.check_handover(r, "a1", .Some("a2")) == .Ready
+    assert Roster.check_handover(r, "a1", .Some("stranger")) == .Stranger
+
+    assert Roster.check_handover(r, "a2", .None) == .SignIn
+    assert Roster.check_handover(r, "a2", .Some("a1")) == .SignIn
+    assert Roster.check_handover(r, "a2", .Some("stranger")) == .SignIn
+    assert Roster.check_handover(r, "a2", .Some("a2")) == .Ready
+}

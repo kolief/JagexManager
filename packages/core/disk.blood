@@ -1,0 +1,63 @@
+namespace jm.core
+
+priv fn disk_parent_dir(path: str) -> Option<str> {
+    let n: u64 = path.len()
+    if n == 0 {
+        return .None
+    }
+    let last_sep: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = path.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(idx) = last_sep else {
+        return .None
+    }
+    if idx == 0 {
+        return .None
+    }
+    if idx == 2 && path.byte(1) == ':' {
+        return .None
+    }
+    .Some(path[0..idx].clone())
+}
+
+priv fn write_draft(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Truncate)?
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(file, data.view_of())?
+        std.sys.Fs.sync(file, .Stable)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    std.sys.Fs.close(move file)?
+    if failed is .Some(e) {
+        fail e.clone()
+    }
+}
+
+pub fn disk_replace(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if disk_parent_dir(path) is .Some(dir) {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let draft: str = "$path.tmp"
+    try {
+        write_draft(draft, data)?
+        std.sys.Fs.rename(draft, path)?
+    } catch {
+        e => {
+            let _ = try {
+                std.sys.Fs.remove(draft)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            fail e
+        }
+    }
+}

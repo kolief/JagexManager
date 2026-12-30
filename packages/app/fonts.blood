@@ -1,0 +1,36 @@
+namespace jm.app
+
+pub struct Face {
+    pub id: u8
+    pub path: str
+}
+
+pub fn plain_text() needs { Shim } {
+    let _ = Shim.plain_text()
+}
+
+pub fn unpack(folder: str, game: str) -> Vec<Face> needs { Shim } {
+    let faces: Vec<Face> = [Face { id: FACE_ICON, path: "C:\\Windows\\Fonts\\SegoeIcons.ttf" }]
+    let parts: Vec<(u8, str)> = [(FACE_BODY, "Inter.ttf"), (FACE_STRONG, "Inter-Medium.ttf"), (FACE_ITALIC, "Inter-Italic.ttf"), (FACE_HEADING, "Cinzel.ttf")]
+    for i in 0u32..4u32 {
+        let (id, name) = parts[i.to_u64()]
+        let path = "$folder\\$name"
+        if Shim.unpack_font(std.bytes.of_str(path), i) != 0u32 {
+            faces.push(Face { id, path: path.clone() })
+        }
+    }
+    if !game.is_empty() {
+        faces.push(Face { id: FACE_GAME, path: game.clone() })
+        draw_pixels(FACE_GAME_TAB, folder, game, 24u32, false, false, mut faces)
+        draw_pixels(FACE_GAME_SMALL, folder, game, 12u32, false, false, mut faces)
+        draw_pixels(FACE_GAME_BADGE, folder, game, 10u32, true, false, mut faces)
+        draw_pixels(FACE_GAME_ITALIC, folder, game, 16u32, false, true, mut faces)
+    }
+    faces
+}
+
+priv fn draw_pixels(id: u8, folder: str, game: str, px: u32, bold: bool, italic: bool, mut faces: Vec<Face>) needs { Shim } {
+    let path = "$folder\\game-${id}-${px}.ttf"
+    let made = Shim.pixel_font(std.bytes.of_str(game), std.bytes.of_str("RuneScape"), std.bytes.of_str(path), px, if bold { 1u32 } else { 0u32 }, if italic { 1u32 } else { 0u32 })
+    faces.push(Face { id, path: if made != 0u32 { path } else { game.clone() } })
+}

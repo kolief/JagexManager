@@ -1,0 +1,19 @@
+Workspace {
+    members: [
+        "packages/core",
+        "packages/win32",
+        "packages/app",
+        "vendor/ui",
+        "vendor/ui_tokens",
+        "vendor/ui_render_plan",
+        "vendor/ui_handoff",
+        "vendor/ui_doc",
+        "vendor/ui_authority",
+        "vendor/ui_app",
+    ]
+    grants: [
+        Grant { via: ["http.tls", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http.tls", "tls"], caps: [.Fs] }
+        Grant { via: ["http.tls", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

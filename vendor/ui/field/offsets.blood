@@ -1,0 +1,178 @@
+namespace ui
+
+pub service SpanWidth {
+    fn width(text: Vec<u8>, lo: u64, hi: u64) -> f32
+}
+
+pub layer HostSpanWidth(host: u64, size_pt: f32, face: u64): ui.SpanWidth needs { ui.WindowHost } {
+    fn width(text: Vec<u8>, lo: u64, hi: u64) -> f32 {
+        if hi <= lo || hi > text.len() { return 0.0 }
+        let all: [u8] = text.view_of()
+        let sub: [u8] = all[lo..hi]
+        let empty: [u8] = all[0u64..0u64]
+        ui.WindowHost.measure_text(host, sub, size_pt, face, empty)
+    }
+}
+
+priv const BIDI_MAX_TEXT: u64 = 1048576u64
+
+priv const BIDI_CHUNK: u64 = 128u64
+
+priv const BIDI_L: u8 = ui.tokens.BIDI_L
+priv const BIDI_R: u8 = ui.tokens.BIDI_R
+priv const BIDI_AL: u8 = ui.tokens.BIDI_AL
+priv const BIDI_AN: u8 = ui.tokens.BIDI_AN
+
+@budget(max_heap_allocs: 0)
+priv fn bidi_decode(text: Vec<u8>, len: u64, pos: u64) -> (u32, u64) {
+    let (cp, step) = ui.utf8_scalar(text.view_of(), pos, len)
+    let next = if step > 0u64 { pos + step } else if pos > len { pos } else { len }
+    (cp, next)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn bidi_class(cp: u32) -> u8 {
+    ui.tokens.bidi_class(cp)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bidi_interval_packed(text: Vec<u8>, lo: u64, hi: u64) -> u8 {
+    let cl = ui.tokens.BidiCluster.new()
+    let pos = lo
+    while pos < hi {
+        let (cp, next) = bidi_decode(text, hi, pos)
+        cl.push(cp)
+        pos = next
+    }
+    cl.finish()
+}
+
+priv fn bidi_measure(text: Vec<u8>, lo: u64, hi: u64) -> f32 needs { ui.SpanWidth } {
+    if hi <= lo { return 0.0 }
+    let w = ui.SpanWidth.width(text, lo, hi)
+    if std.f32.is_finite(w) && w > 0.0 { w } else { 0.0 }
+}
+
+pub fn bidi_offsets(text: Vec<u8>, bytes: Vec<u64>, mut out: Vec<f32>) -> u64 needs { ui.SpanWidth } {
+    out.clear()
+    let len = text.len()
+    let count = bytes.len()
+    if len == 0u64 || len > BIDI_MAX_TEXT || count == 0u64 || bytes[0u64] != 0u64 { return 0u64 }
+    for i in 1..count {
+        if bytes[i] <= bytes[i - 1u64] || bytes[i] > len { return 0u64 }
+    }
+    for _ in 0..count { out.push(0.0) }
+
+    let scan_len = if count > 1u64 { bytes[count - 1u64] } else { len }
+    let has_rtl = false
+    let first_strong: u8 = 0u8
+    let pos: u64 = 0u64
+    while pos < scan_len {
+        let (cp, next) = bidi_decode(text, scan_len, pos)
+        let c = ui.bidi_class(cp)
+        if c == BIDI_R || c == BIDI_AL {
+            has_rtl = true
+            if first_strong == 0u8 { first_strong = 2u8 }
+        } else if c == BIDI_AN {
+            has_rtl = true
+        } else if c == BIDI_L && first_strong == 0u8 {
+            first_strong = 1u8
+        }
+        pos = next
+    }
+
+    if count == 1u64 {
+        let w = bidi_measure(text, 0u64, len)
+        if !(w > 0.0) { return 0u64 }
+        out[0u64] = if first_strong == 2u8 { w } else { 0.0 }
+        return 1u64
+    }
+
+    if !has_rtl {
+        let start: u64 = 0u64
+        for i in 1..count {
+            if i - 1u64 > start && bytes[i] - bytes[start] > BIDI_CHUNK { start = i - 1u64 }
+            out[i] = out[start] + bidi_measure(text, bytes[start], bytes[i])
+        }
+        let last = out[count - 1u64]
+        return if std.f32.is_finite(last) && last > 0.0 { count } else { 0u64 }
+    }
+
+    let base: u8 = if first_strong == 2u8 { 1u8 } else { 0u8 }
+    let total = bidi_layout(text, bytes, base, mut out)
+    if std.f32.is_finite(total) && total > 0.0 { count } else { 0u64 }
+}
+
+priv fn bidi_layout(text: Vec<u8>, bytes: Vec<u64>, base: u8, mut out: Vec<f32>) -> f32 needs { ui.SpanWidth } {
+    let n = bytes.len() - 1u64
+    let lvl: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        lvl.push(bidi_interval_packed(text, bytes[i], bytes[i + 1u64]))
+    }
+    ui.tokens.bidi_resolve_implicit_in_place(mut lvl, base == 1u8)
+
+    let vis_runs: Vec<ui.tokens.BidiRun> = Vec.new<ui.tokens.BidiRun>()
+    ui.tokens.bidi_coalesce_and_reorder(lvl.view_of(), mut vis_runs)
+    let nruns = vis_runs.len()
+
+    let pen: f32 = 0.0
+    for vi in 0..nruns {
+        let vr = vis_runs[vi]
+        let lo = vr.start
+        let hi = vr.start + vr.len
+        let rtl = vr.is_rtl()
+        let rw: f32 = 0.0
+        if hi - lo == 1u64 {
+            rw = bidi_measure(text, bytes[lo], bytes[hi])
+        } else {
+            let run_base: f32 = 0.0
+            let cstart = lo
+            let first = lo + 1u64
+            let past = hi + 1u64
+            for k in first..past {
+                if k - 1u64 > cstart && bytes[k] - bytes[cstart] > BIDI_CHUNK {
+                    cstart = k - 1u64
+                    run_base = out[cstart]
+                }
+                let w = run_base + bidi_measure(text, bytes[cstart], bytes[k])
+                if k < hi { out[k] = w } else { rw = w }
+            }
+            for k in first..hi {
+                if rtl {
+                    let local = if out[k] > rw { rw } else { out[k] }
+                    out[k] = pen + (rw - local)
+                } else {
+                    out[k] = pen + out[k]
+                }
+            }
+        }
+        if lo > 0u64 && vr.level < lvl[lo - 1u64] {
+            out[lo] = if rtl { pen + rw } else { pen }
+        }
+        if hi < n && vr.level < lvl[hi] {
+            out[hi] = if rtl { pen } else { pen + rw }
+        }
+        pen = pen + rw
+    }
+
+    out[0u64] = if base == 1u8 { pen } else { 0.0 }
+    out[n] = if base == 1u8 { 0.0 } else { pen }
+    pen
+}
+
+pub fn host_field_offsets(host: u64, text: Vec<u8>, size_pt: f32, face: u64, bytes: Vec<u64>, mut out: Vec<f32>) -> u64 needs { ui.WindowHost } {
+    out.clear()
+    let count = bytes.len()
+    if host == 0u64 || count == 0u64 || text.len() == 0u64 || !std.f32.is_finite(size_pt) || !(size_pt > 0.0) { return 0u64 }
+
+    out.reserve(count)
+    for _ in 0..count { out.push(0.0) }
+    let got = {
+        let xs: [f32] = out.view_of_mut()
+        ui.WindowHost.field_offsets(host, text.view_of(), size_pt, face, bytes.view_of(), mut xs)
+    }
+    if got == count { return count }
+    out.clear()
+    provide { ui.HostSpanWidth(host, size_pt, face) } { ui.bidi_offsets(text, bytes, mut out) }
+}

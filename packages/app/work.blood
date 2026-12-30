@@ -1,0 +1,52 @@
+namespace jm.app
+
+pub enum Job {
+    Refresh { wait: u64, account: str, session: str }
+    Levels { search: u64, name: str }
+    Release
+    Advance { login: u64, flow: jm.core.LoginFlow, url: str }
+    CloseLauncher(str)
+}
+
+pub enum Reply {
+    Refreshed { wait: u64, account: str, session: str, result: Result<Vec<jm.core.Character>, jm.core.JagexError> }
+    Levels { search: u64, name: str, found: bool, levels: Option<jm.core.Levels> }
+    Release(Option<jm.core.Release>)
+    Advanced { login: u64, result: Result<jm.core.LoginStep, str> }
+    LauncherClosed(Option<str>)
+}
+
+pub fn run_job(move job: Job) -> Reply needs { http.Client, jm.win32.LauncherSys } {
+    match move job {
+        .Refresh { wait, account, session } => {
+            let result = try jm.core.jagex_list_characters(session)
+            .Refreshed { wait, account, session, result }
+        }
+        .Levels { search, name } => {
+            let found = try jm.core.hiscores_find(name)
+            match move found {
+                .Ok(levels) => .Levels { search, name, found: true, levels }
+                .Err(_) => .Levels { search, name, found: false, levels: .None }
+            }
+        }
+        .Release => .Release(jm.core.release_check())
+        .Advance { login, flow, url } => {
+            let result: Result<jm.core.LoginStep, str> = try {
+                .Ok(flow.advance(url)?)
+            } catch {
+                jm.core.AuthError { message } => .Err(message)
+                jm.core.JagexError { message, .. } => .Err(message)
+            }
+            .Advanced { login, result }
+        }
+        .CloseLauncher(program) => {
+            let error: Option<str> = try {
+                jm.win32.Launcher.close(program)?
+                .None
+            } catch {
+                jm.win32.LauncherError { message } => .Some(message)
+            }
+            .LauncherClosed(error)
+        }
+    }
+}

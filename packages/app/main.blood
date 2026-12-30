@@ -1,0 +1,284 @@
+namespace jm.app
+
+priv const HANDS: u64 = 3
+
+priv fn wake_running(command: jm.core.Command) needs { Host } {
+    let sent = try {
+        jm.win32.relay_send(jm.win32.relay_pipe_name()?, jm.core.command_write(command))
+    } catch {
+        jm.win32.Win32Error { .. } => false
+    }
+    if !sent { jm.win32.inform("JagexManager is already running.") }
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+    provide { std.tasks.PoolTasks } {
+    provide { jm.win32.Win32Sys, jm.win32.LauncherSys, ui.WindowHost, Shim, Bell } {
+        plain_text()
+        let args = std.os.args()
+        let autostarted = args.contains(jm.win32.AUTOSTART_MINIMISED)
+        let command = jm.core.command_parse(args)
+        let .Some(lock) = jm.win32.InstanceLock.acquire(jm.win32.INSTANCE_MUTEX_NAME) else {
+            if command is .Some(_) || !autostarted {
+                wake_running(command ?? jm.core.Command { kind: .Open, target: .None })
+            }
+            return 0u8
+        }
+        defer lock.release()
+
+        let a = App.load()
+        a.waiting = command.clone()
+        let quiet = autostarted || command is .Some(_)
+        a.hidden = quiet
+
+        let relay: Option<jm.win32.RelayServer> = try { .Some(jm.win32.RelayServer.listen(jm.win32.relay_pipe_name()?)?) } catch { jm.win32.Win32Error { .. } => .None }
+        a.inbox = try { .Some(jm.win32.Inbox.open()?) } catch { jm.win32.Win32Error { .. } => .None }
+
+        let r = ui.app.Runner.open<Win, Msg>()
+        let jobs = std.sync.Channel.new<Job>(0)
+        let replies = std.sync.Channel.new<Reply>(0)
+        open_window(mut r, mut a)
+        scope {
+            let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            while run_window(mut r, mut a, relay, replies, quiet) {
+                let busy: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                for hand in move hands {
+                    if std.tasks.Task.is_finished(hand) { std.tasks.Task.join_ok(move hand) } else { busy.push(move hand) }
+                }
+                hands = move busy
+                let later: Vec<Job> = []
+                for job in move std.mem.take(mut a.jobs) {
+                    if a.away >= HANDS && job is .Refresh { .. } {
+                        later.push(move job)
+                        continue
+                    }
+                    let _ = jobs.try_send(move job)
+                    a.away += 1
+                    hands.push(fork {
+                        match jobs.try_recv() {
+                            .Ok(next) => { let _ = replies.try_send(run_job(move next)) }
+                            .Err(_) => ()
+                        }
+                        Bell.wake()
+                    })
+                }
+                a.jobs = move later
+            }
+            if relay is .Some(server) { server.close() }
+            Shim.leave(0u32)
+            for hand in move hands { std.tasks.Task.join_ok(move hand) }
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move replies)
+        r.close()
+        0u8
+    }
+    }
+    }
+}
+
+priv fn show_faces(mut r: ui.app.Runner<Win, Msg>, a: App) needs { Host, ui.WindowHost } {
+    for f in unpack("${a.paths.data}\\fonts", if a.game { a.paths.font } else { "" }) { r.font(f.id, f.path, 0u8) }
+}
+
+priv fn open_window(mut r: ui.app.Runner<Win, Msg>, mut a: App) needs { Host, ui.WindowHost } {
+    try { std.sys.Fs.make_dir_all("${a.paths.data}\\fonts")? } catch { std.sys.IoError { .. } => () }
+    show_faces(mut r, a)
+    a.faces_stale = false
+    a.show()
+}
+
+priv fn run_window(
+    mut r: ui.app.Runner<Win, Msg>,
+    mut a: App,
+    relay: Option<jm.win32.RelayServer>,
+    replies: std.sync.Channel<Reply>,
+    quiet: bool,
+) -> bool needs { Host, ui.WindowHost } {
+    while r.next(mut a, declare, draw, { mut s, move m, mut c => s.update(move m, mut c) }) {
+        if a.hwnd == 0 {
+            a.hwnd = jm.win32.find_window(title_text())
+            if a.hwnd == 0 { continue }
+            jm.win32.wake_window(a.hwnd)
+            Shim.listen(a.hwnd)
+        }
+        if !a.started {
+            a.started = true
+            if quiet {
+                a.hide_to_tray()
+                if !a.tray {
+                    jm.win32.minimise_window(a.hwnd, false)
+                    a.iconic = true
+                }
+            }
+            send(mut r, mut a, .Main, .Start)
+            if !jm.win32.Autostart.current().repair() {
+                a.say("JagexManager could not update its Windows startup entry. Turn Start with Windows off and on again in Settings.")
+                r.invalidate(.Main)
+            }
+        }
+        a.listen(relay, replies)
+        if !a.replies.is_empty() || !a.notices.is_empty() || !a.heard.is_empty() || a.sign_in is .Some(_) { send(mut r, mut a, .Main, .Hear) }
+        a.follow_window()
+        settle_window(mut r, mut a)
+        if a.faces_stale {
+            a.faces_stale = false
+            show_faces(mut r, a)
+            r.invalidate_all()
+        }
+        if !a.jobs.is_empty() { return true }
+    }
+    false
+}
+
+priv fn send(mut r: ui.app.Runner<Win, Msg>, mut a: App, id: Win, move msg: Msg) needs { Host, ui.WindowHost } {
+    let _ = r.send(mut a, id, move msg, { mut s, move m, mut c => s.update(move m, mut c) })
+}
+
+priv fn App.listen(mut a: App, relay: Option<jm.win32.RelayServer>, replies: std.sync.Channel<Reply>) needs { Host } {
+    loop {
+        match replies.try_recv() {
+            .Ok(reply) => {
+                a.replies.push(move reply)
+                a.away -= 1
+            }
+            .Err(_) => break
+        }
+    }
+    if a.inbox is .Some(inbox) {
+        while inbox.poll() is .Some(notice) { a.notices.push(notice) }
+    }
+    if relay is .Some(server) {
+        while server.poll() is .Some(text) {
+            if jm.core.command_read(text) is .Some(command) { a.heard.push(command) }
+        }
+    }
+}
+
+priv fn App.follow_window(mut a: App) needs { Host } {
+    if a.closed { return }
+    let iconic = jm.win32.is_minimised(a.hwnd)
+    if iconic && !a.iconic {
+        a.hide_to_tray()
+        a.rest()
+    }
+    a.iconic = iconic
+    if a.hidden && !a.tray && !iconic && jm.win32.is_visible(a.hwnd) { a.hidden = false }
+    if a.rising && !a.hidden {
+        a.rising = false
+        jm.win32.show_window(a.hwnd, true)
+        let _ = jm.win32.activate_window(a.hwnd)
+    }
+}
+
+priv fn settle_window(mut r: ui.app.Runner<Win, Msg>, mut a: App) needs { Host, ui.WindowHost } {
+    let pane = pane_id(a.page.tab)
+    let mark = a.page.scroll
+    let focus = a.page.focus
+    let hovered = ui.Id.none()
+    let spot: Option<ui.Rect> = .None
+    let origin: (f32, f32) = (0.0, 0.0)
+    let scale: f32 = 1.0
+    let host = r.window_handle(.Main)
+    if r.find_slot(.Main) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(lw) {
+            mark.at = lw.session.scene.scroll_of(pane)
+            if lw.session.scene.scroll_range_of(pane) is .Some(range) { mark.most = range.most }
+            if lw.session.scene.rect_of(pane) is .Some(rect) { mark.view = rect.h }
+            focus = lw.session.scene.focused()
+            hovered = lw.session.scene.hovered()
+            if a.offer is .Some(o) && o.anchor is .Below(id) { spot = lw.session.scene.rect_of(id) }
+            if a.dragged is .Some(_) {
+                let cards: Vec<(str, ui.Rect)> = []
+                for card in a.page.cards {
+                    if lw.session.scene.rect_of(card_id(card.id)) is .Some(rect) { cards.push((card.id.clone(), rect)) }
+                }
+                a.cards = cards
+            }
+            let _ = lw.sh.set_cursor(a.cursor(hovered, focus))
+            r.restore_slot(ix, move lw)
+        }
+    }
+    if r.window(.Main) is .Some(info) { scale = info.scale }
+    let left: i32 = 0
+    let top: i32 = 0
+    Shim.origin(a.hwnd, mut left, mut top)
+    origin = (left.to_f32(), top.to_f32())
+    let left_options = a.page.focus == options_id() && focus != options_id()
+    if mark != a.page.scroll || focus != a.page.focus {
+        a.page.scroll = mark
+        a.page.focus = focus
+        r.invalidate(.Main)
+    }
+    if left_options { send(mut r, mut a, .Main, .SaveOptions) }
+    if a.seek is .Some(id) {
+        a.seek = .None
+        send(mut r, mut a, .Main, .Seek(id))
+    }
+    if a.offer is .Some(_) {
+        a.place_offer(origin, scale, spot, focus, host)
+        r.invalidate(.Main)
+        if a.page.covered { send(mut r, mut a, .Main, .Seek(veil_id())) }
+    }
+    a.place_sub(host)
+    a.place_tip(scale, host)
+    a.place_prompt(host)
+    let edge = a.look.menu_edge_rgb
+    let popup = std.mem.replace(mut a.popup, .None)
+    if move popup is .Some(p) {
+        if !p.shown && r.is_open(.Menu) {
+            p.shown = true
+            Shim.edge(jm.win32.find_window(if p.tray { TRAY_TITLE } else { MENU_TITLE }), edge, 0u32)
+        }
+        a.popup = .Some(move p)
+    }
+    if a.popup is .Some(p) && p.sub is .Some(_) && r.is_open(.Sub) { Shim.edge(jm.win32.find_window(SUB_TITLE), edge, 0u32) }
+    if a.tip is .Some(_) && r.is_open(.Tip) { Shim.edge(jm.win32.find_window(TIP_TITLE), edge, 1u32) }
+    settle_prompt(mut r, mut a)
+}
+
+priv fn settle_prompt(mut r: ui.app.Runner<Win, Msg>, mut a: App) needs { Host, ui.WindowHost } {
+    if !r.is_open(.Ask) { return }
+    let held = std.mem.replace(mut a.prompt, .None)
+    let .Some(p) = move held else { return }
+    let fresh = !p.placed
+    let now = p.focus
+    if fresh {
+        p.placed = true
+        Shim.own(jm.win32.find_window(p.title), a.hwnd)
+    } else if r.find_slot(.Ask) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(lw) {
+            now = lw.session.scene.focused()
+            let _ = lw.sh.set_cursor(if lw.session.scene.hovered() == answer_id() { .Text } else { .Default })
+            r.restore_slot(ix, move lw)
+        }
+    }
+    let moved = now != p.focus
+    p.focus = now
+    a.prompt = .Some(move p)
+    if moved { r.invalidate(.Ask) }
+    if fresh { send(mut r, mut a, .Ask, .AskReady) }
+}
+
+priv fn App.cursor(a: App, hovered: ui.Id, focus: ui.Id) -> ui.PointerCursor {
+    let _ = focus
+    if a.dragged is .Some(_) { return .ResizeNS }
+    if hovered == search_id() || hovered == options_id() { return .Text }
+    let body = ui.key("root").child("body")
+    let links: Vec<ui.Id> = [
+        body.child("top").child("accounts"),
+        body.child("top").child("settings"),
+        body.child("status").child("in").child("act"),
+        body.child("update").child("in").child("open"),
+        body.child("update").child("in").child("later"),
+    ]
+    if links.contains(hovered) { return .Pointer }
+    for card in a.page.cards {
+        if hovered == grip_id(card.id) { return .ResizeNS }
+        if hovered == card_id(card.id).child("hidden").child("hold").child("link") { return .Pointer }
+    }
+    .Default
+}

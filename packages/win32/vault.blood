@@ -1,0 +1,35 @@
+namespace jm.win32
+
+pub fn vault_load(path: str) -> Vec<jm.core.Account> needs { std.sys.Fs, Win32Sys } fails { Win32Error, jm.core.BackupError, std.sys.IoError } {
+    if !file_exists(path) {
+        return []
+    }
+    let raw: Vec<u8> = std.sys.Fs.read(path)?
+    let plain: Vec<u8> = dpapi_unprotect(raw) catch {
+        Win32Error { .. } => fail jm.core.BackupError { message: "The saved accounts could not be read." }
+    }
+    let text: str = std.text.from_utf8(plain) catch {
+        std.Malformed { .. } => fail jm.core.BackupError { message: "The saved accounts could not be read." }
+    }
+    jm.core.accounts_from_json(text)?
+}
+
+pub fn vault_save(path: str, accounts: Vec<jm.core.Account>) needs { std.sys.Fs, Win32Sys } fails { Win32Error, std.sys.IoError } {
+    let json: str = jm.core.accounts_to_json(accounts)
+    let raw: Vec<u8> = std.bytes.of_str(json)
+    let encrypted: Vec<u8> = dpapi_protect(raw)?
+    jm.core.disk_replace(path, encrypted)?
+}
+
+pub fn vault_set_aside(path: str, timestamp_tag: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target: str = "$path.$timestamp_tag.damaged"
+    try {
+        std.sys.Fs.rename(path, target)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = std.sys.Fs.copy_file(path, target)?
+            std.sys.Fs.remove(path)?
+        }
+    }
+    target
+}

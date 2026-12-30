@@ -1,0 +1,442 @@
+namespace jm.app
+
+priv const SETTLE: i64 = 300_000_000
+
+priv fn wait_for(ns: i64) -> std.time.Duration { std.time.Duration { ns } }
+
+pub fn App.refresh(mut a: App, accounts: Vec<str>, move then: Then, mut c: ui.Cmds<Msg>) needs { Host } {
+    let id = a.fresh_id()
+    let left: u64 = 0
+    for entry in a.roster.accounts {
+        if accounts.contains(entry.account.id) {
+            a.jobs.push(.Refresh { wait: id, account: entry.account.id.clone(), session: entry.account.session_id.clone() })
+            left += 1
+        }
+    }
+    let wait = Wait { id, left, reached: true, then: move then }
+    if left == 0 {
+        a.settle(move wait, mut c)
+    } else {
+        a.waits.push(move wait)
+    }
+}
+
+pub fn App.refresh_all(mut a: App, move then: Then, mut c: ui.Cmds<Msg>) needs { Host } {
+    a.refreshed = now()
+    if a.refreshing {
+        a.settle(Wait { id: 0, left: 0, reached: true, then: move then }, mut c)
+        return
+    }
+    a.refreshing = true
+    let ids: Vec<str> = []
+    for entry in a.roster.accounts { ids.push(entry.account.id.clone()) }
+    a.refresh(ids, move then, mut c)
+}
+
+pub fn App.refreshed_account(
+    mut a: App,
+    wait: u64,
+    account: str,
+    session: str,
+    move result: Result<Vec<jm.core.Character>, jm.core.JagexError>,
+    mut c: ui.Cmds<Msg>,
+) needs { Host } {
+    let done = a.roster.apply_refresh(account, session, move result)
+    if done.changed {
+        a.drop_clients()
+        let _ = a.save()
+    }
+    for i in 0..a.waits.len() {
+        if a.waits[i].id == wait {
+            a.waits[i].left -= 1
+            if !done.reached { a.waits[i].reached = false }
+            if a.waits[i].left == 0 {
+                if a.waits.try_remove(i) is .Some(over) { a.settle(move over, mut c) }
+            }
+            return
+        }
+    }
+}
+
+priv fn App.settle(mut a: App, move wait: Wait, mut c: ui.Cmds<Msg>) needs { Host } {
+    let reached = wait.reached
+    let own = wait.id != 0
+    match move wait.then {
+        .Loaded => {
+            if own { a.refreshing = false }
+            a.warn()
+            a.woken = true
+            if a.settings.check_updates {
+                a.jobs.push(.Release)
+            } else {
+                a.find_levels(true)
+            }
+        }
+        .Freshened => {
+            if own { a.refreshing = false }
+            a.warn()
+            a.find_levels(true)
+        }
+        .Woken => {
+            if own { a.refreshing = false }
+            a.warn()
+        }
+        .Report(id) => {
+            if a.account(id) is .Some(view) {
+                if !reached {
+                    a.say("Jagex could not be reached. Try again in a moment.")
+                } else if !view.expired {
+                    a.say("${view.name}: ${lower(view.tally)}.")
+                }
+            }
+        }
+        .Play { seat, program, tray } => a.finish_play(seat, program, tray)
+        .Batch { batch, place, tray } => a.advance_batch(move batch, place, tray, mut c)
+    }
+}
+
+priv fn App.warn(mut a: App) needs { Host } {
+    if !a.settings.warn_membership { return }
+    let .Some(text) = a.roster.take_membership_warning(now()) else { return }
+    if a.visible() || !a.tell("Membership ending", text, .None) { a.say(text) }
+}
+
+pub fn App.find_levels(mut a: App, rest: bool) needs { Host } {
+    let left = std.mem.replace(mut a.finding, .None)
+    if left is .Some(old) && old.rest { a.rest() }
+    if !a.settings.show_levels {
+        if rest { a.rest() }
+        return
+    }
+    let names = a.roster.level_names()
+    if names.is_empty() {
+        if rest { a.rest() }
+        return
+    }
+    let id = a.fresh_id()
+    a.jobs.push(.Levels { search: id, name: names[0].clone() })
+    a.finding = .Some(Finding { id, names, at: 0, rest })
+}
+
+pub fn App.found_levels(mut a: App, search: u64, name: str, found: bool, levels: Option<jm.core.Levels>) needs { Host } {
+    let taken = std.mem.replace(mut a.finding, .None)
+    let .Some(f) = move taken else { return }
+    if f.id != search {
+        a.finding = .Some(move f)
+        return
+    }
+    if found { a.roster.set_levels(name, levels) }
+    f.at += 1
+    if f.at < f.names.len() {
+        a.jobs.push(.Levels { search, name: f.names[f.at].clone() })
+        a.finding = .Some(move f)
+    } else if f.rest {
+        a.rest()
+    }
+}
+
+priv fn App.program(a: App, account: str, id: str) -> jm.core.Program {
+    let pref = a.roster.get_preference(account, id)
+    a.settings.find_program(a.known, pref.choice, pref.options)
+}
+
+pub fn App.play(mut a: App, id: str, tray: bool, mut c: ui.Cmds<Msg>) needs { Host } {
+    let .Some(row) = a.character(id) else { return }
+    let .Some(seat) = a.roster.seat(row.account_id, id) else { return }
+    let program = a.program(row.account_id, id)
+    if !row.running && !program.installed() {
+        a.say(jm.core.missing_client(program.name))
+        if tray { a.restore() }
+        return
+    }
+    a.roster.busy.insert(id.clone())
+    a.refresh([row.account_id.clone()], .Play { seat, program, tray }, mut c)
+}
+
+priv fn App.launch(mut a: App, seat: jm.core.Seat, program: jm.core.Program) -> Result<bool, str> needs { Host } {
+    try {
+        if !a.roster.may_start(seat, program.name, program.installed())? { return .Ok(false) }
+        for entry in a.roster.accounts {
+            if entry.account.id == seat.account_id {
+                for ch in entry.account.characters {
+                    if ch.id == seat.character_id {
+                        let client = jm.win32.Client.start(program.path, program.arguments, entry.account.session_id, ch)?
+                        a.clients.push((seat.character_id.clone(), move client))
+                        return .Ok(true)
+                    }
+                }
+            }
+        }
+        .Ok(false)
+    } catch {
+        jm.core.PlayError { message } => .Err(message)
+        jm.win32.Win32Error { message, .. } => .Err(message)
+    }
+}
+
+priv fn App.finish_play(mut a: App, seat: jm.core.Seat, program: jm.core.Program, tray: bool) needs { Host } {
+    let _ = a.roster.busy.remove(seat.character_id)
+    let latest = a.roster.seat(seat.account_id, seat.character_id) ?? seat.clone()
+    let started = true
+    match a.launch(latest, program) {
+        .Ok(true) => {
+            a.roster.attach(seat.character_id, now())
+            a.roster.stamp_played(seat.account_id, seat.character_id, now())
+            a.save_quietly()
+            a.say("Started ${latest.name} in ${program.name}.")
+        }
+        .Ok(false) => a.say("${latest.name} is already running.")
+        .Err(text) => {
+            started = false
+            a.say(text)
+        }
+    }
+    if tray && !started { a.restore() }
+}
+
+pub fn App.play_many(mut a: App, chosen: Vec<(str, str)>, place: str, tray: bool, mut c: ui.Cmds<Msg>) needs { Host } {
+    let seats = a.roster.seats(chosen)
+    let batch = a.roster.start_batch(seats, a.settings.gap)
+    a.refresh(batch.owners(), .Batch { batch, place: place.clone(), tray }, mut c)
+}
+
+pub fn App.resume(mut a: App, id: u64, mut c: ui.Cmds<Msg>) needs { Host } {
+    for i in 0..a.parked.len() {
+        if a.parked[i].id == id {
+            if a.parked.try_remove(i) is .Some(p) { a.advance_batch(p.batch.clone(), p.place, p.tray, mut c) }
+            return
+        }
+    }
+}
+
+priv fn App.advance_batch(mut a: App, move batch: jm.core.Batch, place: str, tray: bool, mut c: ui.Cmds<Msg>) needs { Host } {
+    loop {
+        match batch.next(mut a.roster) {
+            .Wait { seconds } => {
+                let id = a.fresh_id()
+                a.parked.push(Parked { id, batch: move batch, place: place.clone(), tray })
+                c.after(wait_for(seconds.to_i64() * 1_000_000_000), .Resume(id))
+                return
+            }
+            .Start { seat } => {
+                let program = a.program(seat.account_id, seat.character_id)
+                match a.launch(seat, program) {
+                    .Ok(true) => {
+                        batch.started(mut a.roster, program.name, now())
+                        a.save_quietly()
+                    }
+                    .Ok(false) => batch.failed(program.name, "${seat.name} is no longer on this account.")
+                    .Err(text) => batch.failed(program.name, text)
+                }
+            }
+            .Done => break
+        }
+    }
+    let failed = false
+    for o in batch.outcomes {
+        if o.error is .Some(_) { failed = true }
+    }
+    a.say(if batch.outcomes.is_empty() { "Every character $place is already running." } else { jm.core.Outcome.summary(batch.outcomes, place) })
+    if tray && failed { a.restore() }
+}
+
+pub fn App.play_all(mut a: App, id: str, mut c: ui.Cmds<Msg>) needs { Host } {
+    let .Some(view) = a.account(id) else { return }
+    if !view.playable.is_empty() {
+        a.play_many(view.playable, "on ${view.name}", false, mut c)
+        return
+    }
+    let hidden = true
+    for ch in view.characters {
+        if !ch.hidden { hidden = false }
+    }
+    a.say(if view.characters.is_empty() {
+        "${view.name} has no characters yet."
+    } else if !a.roster.search.is_empty() {
+        "Every character on ${view.name} that the search shows is hidden, running or starting."
+    } else if hidden {
+        "Every character on ${view.name} is hidden."
+    } else {
+        "Every shown character on ${view.name} is already running or starting."
+    })
+}
+
+pub fn App.play_group(mut a: App, name: str, tray: bool, mut c: ui.Cmds<Msg>) needs { Host } {
+    let .Some(group) = a.group(name) else { return }
+    if group.playable.is_empty() {
+        a.say("Every character in ${group.name} is already running or starting.")
+        return
+    }
+    a.play_many(group.playable, "in ${group.name}", tray, mut c)
+}
+
+pub fn App.stop(mut a: App, id: str) -> bool needs { Host } {
+    let .Some(at) = a.client_at(id) else { return true }
+    let error: Option<str> = try {
+        a.clients[at].1.stop()?
+        .None
+    } catch {
+        jm.win32.Win32Error { message, .. } => .Some(message)
+    }
+    if error is .Some(text) {
+        a.say(text)
+        return false
+    }
+    true
+}
+
+pub fn App.stop_client(mut a: App, id: str) needs { Host } {
+    let .Some(row) = a.character(id) else { return }
+    if a.stop(id) { a.say("Stopping ${row.name}.") }
+}
+
+pub fn App.stop_all(mut a: App, running: Vec<(str, str)>, group: Option<str>) needs { Host } {
+    let count = running.len()
+    if count == 0 {
+        a.say(match group {
+            .Some(name) => "No clients in $name are running."
+            .None => "No clients are running."
+        })
+        return
+    }
+    let question = match group {
+        .Some(name) => "Stop the $count running clients in $name?"
+        .None => "Stop all $count running clients?"
+    }
+    if count > 1 && !a.confirm(question, "Stop clients") { return }
+    for (_, id) in running {
+        if !a.stop(id) { return }
+    }
+    if count == 1 {
+        let name = match a.character(running[0].1) {
+            .Some(row) => row.name
+            .None => ""
+        }
+        a.say("Stopping $name.")
+    } else {
+        a.say("Stopping $count clients.")
+    }
+}
+
+pub fn App.focus_client(mut a: App, id: str) -> bool needs { Host } {
+    if a.client_at(id) is .Some(at) && a.clients[at].1.focus() { return true }
+    if a.character(id) is .Some(row) {
+        a.say("The game window for ${row.name} could not be brought to the front. It may still be starting.")
+    }
+    false
+}
+
+pub fn App.focus_numbered(mut a: App, number: i32) needs { Host } {
+    let running = a.roster.running_rows()
+    let count = running.len()
+    if count == 0 { return }
+    let at: u64 = 0
+    if number == 0 {
+        for i in 0..count {
+            if a.client_at(running[i].1) is .Some(ix) && a.clients[ix].1.active() {
+                at = (i + 1) % count
+                break
+            }
+        }
+    } else {
+        at = number.to_u64() - 1
+        if at >= count { return }
+    }
+    if a.client_at(running[at].1) is .Some(ix) { let _ = a.clients[ix].1.focus() }
+}
+
+pub fn App.sweep(mut a: App) needs { Host } {
+    let gone: Vec<(str, str)> = []
+    let crashed: Vec<str> = []
+    for (account, id) in a.roster.running_rows() {
+        let .Some(at) = a.client_at(id) else { continue }
+        let alive = a.clients[at].1.running()
+        let broke = a.clients[at].1.watch_and_crashed()
+        if !alive {
+            gone.push((account.clone(), id.clone()))
+            if broke { crashed.push(id.clone()) }
+            continue
+        }
+        let current: Option<jm.core.Placement> = if a.settings.keep_placement { a.clients[at].1.locate() } else { .None }
+        if a.roster.watch(account, id, current) is .Some(saved) && current is .Some(seen) {
+            let placed = a.clients[at].1.place(saved)
+            a.roster.placed(id, placed, seen)
+        }
+    }
+    if gone.is_empty() { return }
+    a.stale = true
+    a.roster.close_rows(gone, now(), a.local.zone)
+    a.save_quietly()
+    a.drop_clients()
+    for id in crashed { a.suggest_restart(id) }
+}
+
+pub fn App.drop_clients(mut a: App) needs { Host } {
+    let kept: Vec<(str, jm.win32.Client)> = []
+    for (id, client) in move std.mem.take(mut a.clients) {
+        if a.roster.running.contains(id) { kept.push((id, move client)) } else { client.close() }
+    }
+    a.clients = move kept
+}
+
+priv fn App.suggest_restart(mut a: App, id: str) needs { Host } {
+    let .Some(row) = a.character(id) else { return }
+    let text = "${row.name} closed unexpectedly."
+    a.suggest(text, "Start again", .PlayAgain(id.clone()))
+    if !a.visible() {
+        let _ = a.tell("Game closed", "$text Click here to start it again.", .Some(.PlayAgain(id.clone())))
+    }
+}
+
+pub fn App.record(mut a: App) needs { Host } {
+    let running = a.roster.running_rows()
+    if running.is_empty() { return }
+    a.roster.record(running, now(), a.local.zone)
+    a.save_quietly()
+}
+
+pub fn App.tile(mut a: App, mut c: ui.Cmds<Msg>) needs { Host } {
+    if a.shown_clients().is_empty() {
+        a.say("No game windows are open yet.")
+        return
+    }
+    let normalised = false
+    for at in a.shown_clients() {
+        if a.clients[at].1.normalise() { normalised = true }
+    }
+    if normalised {
+        c.after(wait_for(SETTLE), .Tile { settled: false, moved: 0 })
+    } else {
+        a.lay_tiles(false, 0, mut c)
+    }
+}
+
+priv fn App.shown_clients(a: App) -> Vec<u64> needs { Host } {
+    let out: Vec<u64> = []
+    for (_, id) in a.roster.running_rows() {
+        if a.client_at(id) is .Some(at) && a.clients[at].1.has_window() { out.push(at) }
+    }
+    out
+}
+
+pub fn App.lay_tiles(mut a: App, settled: bool, before: u64, mut c: ui.Cmds<Msg>) needs { Host } {
+    let shown = a.shown_clients()
+    let count = shown.len()
+    let tiles = jm.core.tiles_lay(count, jm.win32.screens_work_areas())
+    let moved: u64 = 0
+    for i in 0..std.num.min(count, tiles.len()) {
+        if a.clients[shown[i]].1.move_to(tiles[i]) { moved += 1 }
+    }
+    if !settled {
+        c.after(wait_for(SETTLE), .Tile { settled: true, moved })
+        return
+    }
+    moved = std.num.max(moved, before)
+    a.say(if moved != count {
+        "Arranged $moved of $count game windows."
+    } else if moved == 1 {
+        "Arranged the game window."
+    } else {
+        "Arranged $moved game windows."
+    })
+}

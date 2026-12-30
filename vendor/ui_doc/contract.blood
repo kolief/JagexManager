@@ -1,0 +1,107 @@
+namespace ui.doc
+
+@derive(Copy, Eq)
+pub struct Selection { pub anchor: u64 = 0, pub caret: u64 = 0 }
+
+@inline
+pub fn Selection.start(s: Selection) -> u64 {
+    if s.anchor < s.caret { s.anchor } else { s.caret }
+}
+
+@inline
+pub fn Selection.end(s: Selection) -> u64 {
+    if s.anchor > s.caret { s.anchor } else { s.caret }
+}
+
+@inline
+pub fn Selection.is_empty(s: Selection) -> bool { s.anchor == s.caret }
+
+@derive(Copy, Eq)
+pub struct ByteSpan { start: u64 = 0, end: u64 = 0 }
+
+@inline
+pub fn ByteSpan.len(span: ByteSpan) -> u64 {
+    if span.end > span.start { span.end - span.start } else { 0u64 }
+}
+
+@derive(Copy, Eq)
+pub enum Edge { Before, After }
+
+pub enum Edit {
+    Replace { selection: Selection, text: str }
+    Undo
+    Redo
+}
+
+@derive(Copy, Eq)
+pub struct EditDelta { at: u64, deleted_len: u64, inserted_len: u64, rev: u64 }
+
+@derive(Copy)
+pub struct HistoryLimit { edits: u64 = 64, bytes: u64 = 1_048_576 }
+
+pub struct Document {
+    priv text: str
+    priv newlines: u64
+    priv rev: u64
+    priv history: History
+    priv last_delta: Option<EditDelta>
+}
+
+pub fn Document.new(move text: str, limit: HistoryLimit) -> Document {
+    let newlines: u64 = std.bytes.count_byte(text, 10u8)
+    Document { text: move text, newlines, rev: 0, history: History.new(limit), last_delta: .None }
+}
+
+@inline
+pub fn Document.rev(doc: Document) -> u64 { doc.rev }
+
+@inline
+pub fn Document.undo_len(doc: Document) -> u64 { doc.history.undo_len() }
+
+@inline
+pub fn Document.redo_len(doc: Document) -> u64 { doc.history.redo_len() }
+
+@inline
+pub fn Document.len(doc: Document) -> u64 { doc.text.len }
+
+@inline
+pub fn Document.line_count(doc: Document) -> u64 { doc.newlines + 1u64 }
+
+pub fn Document.push_text(doc: Document, mut out: str) { out.push(doc.text) }
+
+@inline
+pub fn Document.text(doc: Document) -> view str from { doc } { doc.text }
+
+pub fn Document.to_str(doc: Document) -> str { doc.text.clone() }
+
+pub fn Document.apply(mut doc: Document, base_rev: u64, edit: Edit) -> Option<EditDelta> {
+    apply_edit(mut doc, base_rev, edit)
+}
+
+pub fn boundary(text: str, at: u64, edge: Edge) -> u64 { snap(text, at, edge) }
+
+pub fn remap_selection(sel: Selection, delta: EditDelta) -> Selection {
+    Selection { anchor: map_offset(sel.anchor, delta), caret: map_offset(sel.caret, delta) }
+}
+
+pub fn remap_span(span: ByteSpan, delta: EditDelta, start_edge: Edge, end_edge: Edge) -> Option<ByteSpan> {
+    if span.start >= span.end { return .None }
+    let lo: u64 = map_offset_biased(span.start, delta, start_edge)
+    let hi: u64 = map_offset_biased(span.end, delta, end_edge)
+    if lo < hi { .Some(ByteSpan { start: lo, end: hi }) } else { .None }
+}
+
+@derive(Copy)
+pub struct EditorSession<Key> {
+    owner: Key
+    selection: Selection = Selection {}
+    scroll_y: f32 = 0.0
+    rev: u64 = 0
+}
+
+pub fn EditorSession.remap<Key>(mut pane: EditorSession<Key>, doc: Document, delta: EditDelta) -> bool {
+    let .Some(sel) = reconcile(pane.selection, pane.rev, doc, delta) else { return false }
+    pane.selection = sel
+    pane.rev = delta.rev
+    true
+}

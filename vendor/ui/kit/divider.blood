@@ -1,0 +1,16 @@
+namespace ui.kit
+
+@derive(Eq, Show, Copy)
+pub enum DividerOrientation { Horizontal, Vertical }
+
+pub fn divider_oriented<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    orientation: DividerOrientation,
+    theme: ui.tokens.Theme,
+) {
+    match orientation {
+        DividerOrientation.Horizontal => divider_h(mut v, key, theme)
+        DividerOrientation.Vertical => divider_v(mut v, key, theme)
+    }
+}
